@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Auto-Restart Browser)
-===============================================================
-- ✅ إغلاق المتصفح بالكامل بعد كل عملية (نجحت أو فشلت) لتفريغ الذاكرة.
-- ✅ الأوقات الدقيقة بناءً على الجدول (15s, 6s, etc.)
-- ✅ تعديل نفس الرسالة وإرفاق صورة لكل مرحلة (Live Screenshots)
-- ✅ كشف الحسابات المعطلة والمحذوفة
-- ✅ تخطي تفعيل API إذا كان مفعلاً مسبقاً
+Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Advanced Stealth)
+===========================================================
+- ✅ تمويه متقدم لتجاوز حماية جوجل (Stealth JS & Context)
+- ✅ إبطاء وتيرة الفتح لمحاكاة الإنسان (Delays)
+- ✅ إغلاق المتصفح بالكامل بعد كل عملية لتفريغ الذاكرة
+- ✅ تعديل الرسالة الحية وإرفاق صور المراحل
 """
 
 import asyncio
@@ -62,7 +61,7 @@ class Config:
 
     HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
     MAX_RETRIES  = int(_env("MAX_RETRIES", "2")) 
-    WORKER_COUNT = int(_env("WORKER_COUNT", "1")) # يجب أن يبقى 1 لضمان عمل إعادة التشغيل بشكل صحيح
+    WORKER_COUNT = 1 # يجب أن يبقى 1
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     @classmethod
@@ -202,7 +201,7 @@ class Database:
             with self._tx() as c: return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
 # ═══════════════════════════════════════════════════════════════════════════
-# HEALTH SERVER & BROWSER
+# HEALTH SERVER & ADVANCED STEALTH BROWSER
 # ═══════════════════════════════════════════════════════════════════════════
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -215,7 +214,25 @@ def start_health_server():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     except: pass
 
-STEALTH_JS = r"Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); window.chrome = window.chrome || { runtime: {} };"
+# تقنيات تمويه متقدمة جداً
+STEALTH_JS = r"""
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+window.chrome = { runtime: {} };
+const originalQuery = window.navigator.permissions.query;
+window.navigator.permissions.query = (parameters) => (
+    parameters.name === 'notifications' ?
+        Promise.resolve({ state: Notification.permission }) :
+        originalQuery(parameters)
+);
+const getParameter = WebGLRenderingContext.prototype.getParameter;
+WebGLRenderingContext.prototype.getParameter = function(parameter) {
+    if (parameter === 37445) return 'Intel Inc.';
+    if (parameter === 37446) return 'Intel Iris OpenGL Engine';
+    return getParameter(parameter);
+};
+"""
 
 class BrowserManager:
     _pw, _browser, _lock = None, None, None
@@ -235,28 +252,50 @@ class BrowserManager:
                     try: await cls._pw.stop()
                     except: pass
                 cls._pw = await async_playwright().start()
-                cls._browser = await cls._pw.chromium.launch(headless=Config.HEADLESS, args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
+                # إضافة أوامر إضافية لتجاوز فحص البوت
+                cls._browser = await cls._pw.chromium.launch(
+                    headless=Config.HEADLESS, 
+                    args=[
+                        "--no-sandbox", 
+                        "--disable-setuid-sandbox", 
+                        "--disable-dev-shm-usage", 
+                        "--disable-gpu", 
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-infobars",
+                        "--window-position=0,0",
+                        "--ignore-certificate-errors",
+                        "--window-size=1920,1080"
+                    ]
+                )
             return cls._browser
 
     @classmethod
     async def new_context(cls):
         browser = await cls._get()
-        ctx = await browser.new_context(viewport={"width": 1366, "height": 768}, user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+        # استخدام بصمة متصفح ويندوز حقيقي
+        ctx = await browser.new_context(
+            viewport={"width": 1920, "height": 1080}, 
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            locale="en-US",
+            timezone_id="America/New_York",
+            device_scale_factor=1,
+            is_mobile=False,
+            has_touch=False
+        )
         await ctx.add_init_script(STEALTH_JS)
         return ctx
 
     @classmethod
     async def full_restart(cls):
-        """إغلاق المتصفح بالكامل وتدمير الذاكرة لإعادة التشغيل النظيف"""
         logger.info("🔄 إعادة تشغيل المتصفح (تفريغ الذاكرة)...")
         if cls._browser:
             try: await cls._browser.close()
-            except Exception as e: logger.warning(f"Error closing browser: {e}")
+            except Exception as e: pass
         if cls._pw:
             try: await cls._pw.stop()
-            except Exception as e: logger.warning(f"Error stopping playwright: {e}")
+            except Exception as e: pass
         cls._browser, cls._pw = None, None
-        await asyncio.sleep(1) # انتظار بسيط لتحرير الموارد
+        await asyncio.sleep(2)
 
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
@@ -285,7 +324,6 @@ class FlowContext:
                 await client.edit_message(self.chat_id, self.msg_id, text, file=path)
                 os.remove(path)
             except Exception as e:
-                logger.warning(f"Screenshot failed, trying text only: {e}")
                 try: await client.edit_message(self.chat_id, self.msg_id, text)
                 except: pass
         else:
@@ -299,10 +337,13 @@ class FlowContext:
             await asyncio.sleep(3)
             content = await self.page.content()
             content = content.lower()
-            if any(w in content for w in ["disabled", "suspended", "deleted", "couldn't find your google account", "couldn't sign you in"]):
-                raise AccountError("الحساب معطل أو محذوف. يرجى استخدام رابط SSO جديد.")
+            # تحديث الرسالة لتناسب حظر السيرفرات
+            if "couldn't sign you in" in content or "couldn't verify" in content:
+                raise AccountError("حظر أمني من جوجل (Google Security Block).\nسيرفر Railway لا يمر أحياناً من حماية جوجل. يرجى إعادة المحاولة برابط جديد.")
+            elif any(w in content for w in ["disabled", "suspended", "deleted"]):
+                raise AccountError("الحساب معطل أو محذوف من قبل Qwiklabs.")
             else:
-                raise AccountError("توقف البوت عند واجهة Google Accounts. الحساب معطل أو الرابط منتهي الصلاحية.")
+                raise AccountError("توقف البوت عند واجهة Google Accounts. الرابط منتهي أو الحساب به مشكلة.")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SSO STEPS
@@ -440,7 +481,12 @@ async def process_task(task: Dict[str, Any]):
         page = await ctx.new_page()
         flow = FlowContext(page, chat_id, project, tid, msg_id)
 
-        await page.goto(task["sso_url"], wait_until="domcontentloaded", timeout=90000)
+        # ⏳ إبطاء البداية لمحاكاة الإنسان (كما طلبت)
+        await flow.update_status("⏳ **جاري تحضير المتصفح (انتظار بسيط)...**")
+        await asyncio.sleep(5) # انتظار 5 ثواني قبل فتح الرابط
+        
+        await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
+        await asyncio.sleep(3) # انتظار بعد تحميل الصفحة
         
         await retry_step(flow, "welcome", step1_welcome_screen)
         await retry_step(flow, "tos", step2_tos_and_country)
@@ -456,18 +502,16 @@ async def process_task(task: Dict[str, Any]):
     
     except AccountError as ae:
         logger.error(f"Account issue: {ae}")
-        if flow: await flow.update_status(f"🚫 **فشل الحساب:**\n\n{str(ae)}")
+        if flow: await flow.update_status(f"🚫 **فشل الدخول:**\n\n{str(ae)}")
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
         if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`")
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
-        # 1. إغلاق الصفحة
         if ctx:
             try: await ctx.close()
             except: pass
-        # 2. تدمير المتصفح بالكامل وتفريغ الذاكرة (سيعمل فقط إذا كان WORKER_COUNT = 1)
         await BrowserManager.full_restart()
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -518,7 +562,7 @@ async def main():
     await client.start(bot_token=Config.BOT_TOKEN)
     logger.info("✅ Bot online")
 
-    workers = [asyncio.create_task(worker()) for _ in range(Config.WORKER_COUNT)]
+    workers = [asyncio.create_task(worker())]
     
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
