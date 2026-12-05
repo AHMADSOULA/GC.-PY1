@@ -17,7 +17,7 @@ import shutil
 #===============================
 API_ID =  '35339972'
 API_HASH = 'fcbb29c0cdd4fbeb66ba017020e721cc'
-BOT_TOKEN = '8811978500:AAENd_EODre4tyVveeE2Rew09J2h3ZautOo'
+BOT_TOKEN = '9236914212:AAHCPtXSJ6LX25NRt1y9TrmMqIpsNmPjNCU'
 
 client = TelegramClient('DDarkNetConfigs_1', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
