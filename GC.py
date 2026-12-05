@@ -1,29 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — PRO Edition (Single File)
-======================================================
-- نشر Cloud Run تلقائياً من روابط SSO (Qwiklabs)
-- طابور مهام + Workers
-- متصفح خفي (Stealth Chromium / Playwright)
-- سكرين شوت تلقائي عند أي خطأ
-- SQLite (مستخدمون + مهام + إعدادات)
-- Health server تلقائي لدعم Railway
-- لوحة إدارة: /stats /broadcast /block /unblock
-
-التثبيت:
-    pip install telethon playwright
-    playwright install chromium
-
-متغيرات البيئة (Railway / Docker / Local):
-    API_ID, API_HASH, BOT_TOKEN          (إلزامي)
-    ADMIN_IDS, PORT, DB_PATH, HEADLESS   (اختياري)
-    MAX_RETRIES, WORKER_COUNT, SCREENSHOT_DIR
+Cloud Run Auto-Deploy Bot — PRO (Fixed)
+=======================================
+الإصلاحات:
+- ✅ تصحيح sqlite3 async context bug (السبب الرئيسي)
+- ✅ WAL mode + check_same_thread=False
+- ✅ استرجاع المهام العالقة عند بدء التشغيل
+- ✅ معالجة SIGTERM (إيقاف نظيف على Railway)
+- ✅ مسار session مطلق وآمن
+- ✅ تحقق من API_ID عند البداية
+- ✅ تسجيل أوضح + استقرار أعلى
 """
 
-# ═══════════════════════════════════════════════════════════════════════════
-# IMPORTS
-# ═══════════════════════════════════════════════════════════════════════════
 import asyncio
 import base64
 import io
@@ -31,13 +20,13 @@ import json
 import logging
 import os
 import re
-import shutil
+import signal
 import sqlite3
 import sys
-import tempfile
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -55,33 +44,41 @@ from playwright.async_api import (
 # ═══════════════════════════════════════════════════════════════════════════
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
-def _env(key: str, default: Optional[str] = None, required: bool = False) -> Optional[str]:
+def _env(key, default=None, required=False):
     v = os.getenv(key, default)
     if required and not v:
         raise RuntimeError(f"[CONFIG] متغير بيئة مفقود: {key}")
     return v
 
+
 class Config:
-    API_ID     = int(_env("API_ID", "0") or 0)
-    API_HASH   = _env("API_HASH", required=True)
-    BOT_TOKEN  = _env("BOT_TOKEN", required=True)
+    API_ID    = int(_env("API_ID", "0") or 0)
+    API_HASH  = _env("API_HASH", required=True)
+    BOT_TOKEN = _env("BOT_TOKEN", required=True)
 
     ADMIN_IDS: List[int] = [
         int(x) for x in (_env("ADMIN_IDS", "") or "").split(",") if x.strip().isdigit()
     ]
 
     PORT           = int(_env("PORT", "8080"))
-    DB_PATH        = _env("DB_PATH", "data/bot.db")
-    SESSION_NAME   = _env("SESSION_NAME", "am2_bot")
-    SCREENSHOT_DIR = _env("SCREENSHOT_DIR", "screenshots")
-    HEADLESS       = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
-    MAX_RETRIES    = int(_env("MAX_RETRIES", "3"))
-    WORKER_COUNT   = int(_env("WORKER_COUNT", "1"))
+    DATA_DIR       = Path(_env("DATA_DIR", "data")).absolute()
+    DB_PATH        = str(DATA_DIR / "bot.db")
+    SESSION_NAME   = str(DATA_DIR / "session" / "bot")
+    SCREENSHOT_DIR = str(Path(_env("SCREENSHOT_DIR", "screenshots")).absolute())
+    LOG_DIR        = str(Path("logs").absolute())
+
+    HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
+    MAX_RETRIES  = int(_env("MAX_RETRIES", "3"))
+    WORKER_COUNT = int(_env("WORKER_COUNT", "1"))
+
+    CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     @classmethod
     def ensure_dirs(cls):
-        for p in [Path(cls.DB_PATH).parent, Path(cls.SCREENSHOT_DIR), Path("logs")]:
+        for p in [cls.DATA_DIR, Path(cls.SESSION_NAME).parent,
+                  Path(cls.SCREENSHOT_DIR), Path(cls.LOG_DIR)]:
             p.mkdir(parents=True, exist_ok=True)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # LOGGER
@@ -97,20 +94,22 @@ def setup_logger() -> logging.Logger:
     sh.setFormatter(fmt)
     log.addHandler(sh)
     try:
-        fh = logging.FileHandler("logs/bot.log", encoding="utf-8")
+        Config.ensure_dirs()
+        fh = logging.FileHandler(os.path.join(Config.LOG_DIR, "bot.log"), encoding="utf-8")
         fh.setFormatter(fmt)
         log.addHandler(fh)
     except Exception:
         pass
     return log
 
+
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TEMPLATES
 # ═══════════════════════════════════════════════════════════════════════════
-VLESS_UUID     = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
-VLESS_WS_PATH  = "/Telegram/@AM2_D3/@AHMAD3214"
+VLESS_UUID    = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
+VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
 
 VLESS_TEMPLATE = (
     f"vless://{VLESS_UUID}@google.com:443"
@@ -175,8 +174,8 @@ JSON_TEMPLATE = r'''{
       },
       "tag": "@AM2_D3"
     },
-    {"protocol": "freedom",  "tag": "direct"},
-    {"protocol": "blackhole","tag": "block"}
+    {"protocol": "freedom",   "tag": "direct"},
+    {"protocol": "blackhole", "tag": "block"}
   ],
   "policy": {"levels": {"8": {"connIdle": 300, "downlinkOnly": 1, "handshake": 4, "uplinkOnly": 1}}},
   "routing": {
@@ -191,21 +190,38 @@ JSON_TEMPLATE = r'''{
 DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZiiDYp9iz2YrYpyDZiCDYp9ir2YrYsSAiLCJ2bGVzc1R1bm5lbENvbmZpZyI6eyJ2MnJheUNvbmZpZyI6eyJob3N0IjoiYWx0MTMueXQzLmdncGh0LmNvbSIsInBvcnQiOjQ0MywidXVpZCI6ImFhYWExMTExLWJiYmItNGNjYy04ZGRkLWVlZWVmZmZmMDAwMCIsInNlcnZlck5hbWVJbmRpY2F0aW9uIjoiYWx0MTMueXQzLmdncGh0LmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTQxNDAwODYxMjEyMy5ldXJvcGUtd2VzdDEucnVuLmFwcCJ9LCJpbmplY3RDb25maWciOnsiZW5hYmxlZCI6dHJ1ZSwibW9kZSI6IlBST1hZIiwicHJveHlIb3N0IjoiMTU3LjI0MC45LjM5IiwicGF5bG9hZCI6IkNPTk5FQ1QgW2hvc3RdOltwb3J0XSBIVFRQLzEuMVtjcmxmXXgtY29ubmVjdGVkLXRvOiAzNC4xNDMuNzIuMltjcmxmXXByb3h5LWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl1jb25uZWN0aW9uOiBrZWVwLWFsaXZlW2NybGZddXNlci1hZ2VudDogRkJBVi8wLjAgW2NybGZdeC1pb3JnLWJzaWQ6IEBBTTJfRDNbY3JsZl1bY3JsZl0ifX19"
 
 # ═══════════════════════════════════════════════════════════════════════════
-# DATABASE
+# DATABASE  (✅ مصحح: معاملات متزامنة داخل قفل async)
 # ═══════════════════════════════════════════════════════════════════════════
 class Database:
     def __init__(self, path: str):
-        self.path = path
+        self.path  = path
         self._lock = asyncio.Lock()
         self._init()
 
-    def _conn(self):
-        c = sqlite3.connect(self.path, timeout=30)
+    def _conn(self) -> sqlite3.Connection:
+        c = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA foreign_keys=ON")
         return c
 
+    @contextmanager
+    def _tx(self):
+        """معاملة متزامنة — يجب استدعاؤها داخل async lock."""
+        conn = self._conn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            try: conn.rollback()
+            except Exception: pass
+            raise
+        finally:
+            conn.close()
+
     def _init(self):
-        with self._conn() as c:
+        with self._tx() as c:
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY,
@@ -223,71 +239,98 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_tasks_user   ON tasks(user_id);
             """)
 
+    # ────────── عمليات async ──────────
     async def add_user(self, uid, uname, fname):
-        async with self._lock, self._conn() as c:
-            c.execute("""INSERT INTO users (user_id,username,first_name,joined_at)
-                         VALUES (?,?,?,?)
-                         ON CONFLICT(user_id) DO UPDATE SET
-                           username=excluded.username, first_name=excluded.first_name""",
-                      (uid, uname, fname, datetime.utcnow().isoformat()))
+        async with self._lock:
+            with self._tx() as c:
+                c.execute("""INSERT INTO users (user_id,username,first_name,joined_at)
+                             VALUES (?,?,?,?)
+                             ON CONFLICT(user_id) DO UPDATE SET
+                               username=excluded.username, first_name=excluded.first_name""",
+                          (uid, uname, fname, datetime.utcnow().isoformat()))
 
-    async def is_blocked(self, uid):
-        async with self._lock, self._conn() as c:
-            r = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
-            return bool(r and r["is_blocked"])
+    async def is_blocked(self, uid) -> bool:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
+                return bool(r and r["is_blocked"])
 
     async def set_blocked(self, uid, blocked):
-        async with self._lock, self._conn() as c:
-            c.execute("UPDATE users SET is_blocked=? WHERE user_id=?",
-                      (1 if blocked else 0, uid))
+        async with self._lock:
+            with self._tx() as c:
+                c.execute("UPDATE users SET is_blocked=? WHERE user_id=?",
+                          (1 if blocked else 0, uid))
 
-    async def create_task(self, uid, chat_id, url):
-        async with self._lock, self._conn() as c:
-            cur = c.execute("""INSERT INTO tasks (user_id,chat_id,sso_url,status,created_at)
-                               VALUES (?,?,?, 'pending', ?)""",
-                            (uid, chat_id, url, datetime.utcnow().isoformat()))
-            return cur.lastrowid
+    async def create_task(self, uid, chat_id, url) -> int:
+        async with self._lock:
+            with self._tx() as c:
+                cur = c.execute(
+                    """INSERT INTO tasks (user_id,chat_id,sso_url,status,created_at)
+                       VALUES (?,?,?, 'pending', ?)""",
+                    (uid, chat_id, url, datetime.utcnow().isoformat()))
+                return cur.lastrowid
 
-    async def has_active_task(self, uid):
-        async with self._lock, self._conn() as c:
-            r = c.execute("""SELECT 1 FROM tasks WHERE user_id=?
-                             AND status IN ('pending','processing') LIMIT 1""", (uid,)).fetchone()
-            return r is not None
+    async def has_active_task(self, uid) -> bool:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute(
+                    """SELECT 1 FROM tasks WHERE user_id=?
+                       AND status IN ('pending','processing') LIMIT 1""",
+                    (uid,)).fetchone()
+                return r is not None
 
-    async def next_pending_task(self):
-        async with self._lock, self._conn() as c:
-            r = c.execute("""SELECT * FROM tasks WHERE status='pending'
-                             ORDER BY id ASC LIMIT 1""").fetchone()
-            if not r:
-                return None
-            c.execute("UPDATE tasks SET status='processing', started_at=? WHERE id=?",
-                      (datetime.utcnow().isoformat(), r["id"]))
-            return dict(r)
+    async def next_pending_task(self) -> Optional[Dict[str, Any]]:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute(
+                    "SELECT * FROM tasks WHERE status='pending' ORDER BY id ASC LIMIT 1"
+                ).fetchone()
+                if not r:
+                    return None
+                c.execute("UPDATE tasks SET status='processing', started_at=? WHERE id=?",
+                          (datetime.utcnow().isoformat(), r["id"]))
+                return dict(r)
 
     async def update_task(self, tid, **fields):
         if not fields:
             return
         sets = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [tid]
-        async with self._lock, self._conn() as c:
-            c.execute(f"UPDATE tasks SET {sets} WHERE id=?", vals)
+        async with self._lock:
+            with self._tx() as c:
+                c.execute(f"UPDATE tasks SET {sets} WHERE id=?", vals)
 
-    async def stats(self):
-        async with self._lock, self._conn() as c:
-            return {
-                "users":    c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
-                "tasks":    c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
-                "ok":       c.execute("SELECT COUNT(*) FROM tasks WHERE status='done'").fetchone()[0],
-                "failed":   c.execute("SELECT COUNT(*) FROM tasks WHERE status='failed'").fetchone()[0],
-                "pending":  c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('pending','processing')").fetchone()[0],
-            }
+    async def stats(self) -> Dict[str, int]:
+        async with self._lock:
+            with self._tx() as c:
+                return {
+                    "users":   c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                    "tasks":   c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
+                    "ok":      c.execute("SELECT COUNT(*) FROM tasks WHERE status='done'").fetchone()[0],
+                    "failed":  c.execute("SELECT COUNT(*) FROM tasks WHERE status='failed'").fetchone()[0],
+                    "pending": c.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE status IN ('pending','processing')"
+                    ).fetchone()[0],
+                }
 
-    async def all_user_ids(self):
-        async with self._lock, self._conn() as c:
-            return [r[0] for r in c.execute("SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
+    async def all_user_ids(self) -> List[int]:
+        async with self._lock:
+            with self._tx() as c:
+                return [r[0] for r in c.execute(
+                    "SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
+
+    async def recover_stuck_tasks(self) -> int:
+        """استرجاع المهام العالقة في 'processing' بعد إعادة تشغيل الخدمة."""
+        async with self._lock:
+            with self._tx() as c:
+                cur = c.execute(
+                    "UPDATE tasks SET status='pending', started_at=NULL "
+                    "WHERE status='processing'")
+                return cur.rowcount
+
 
 # ═══════════════════════════════════════════════════════════════════════════
-# HEALTH SERVER (Railway support)
+# HEALTH SERVER (Railway)
 # ═══════════════════════════════════════════════════════════════════════════
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -300,20 +343,23 @@ class _HealthHandler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+
 def start_health_server():
     try:
         srv = HTTPServer(("0.0.0.0", Config.PORT), _HealthHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        logger.info(f"Health server listening on :{Config.PORT}")
+        logger.info(f"Health server on :{Config.PORT}")
     except Exception as e:
         logger.warning(f"Health server failed: {e}")
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # UTILITIES
 # ═══════════════════════════════════════════════════════════════════════════
 def extract_project_id(url: str) -> Optional[str]:
-    m = re.search(r"(qwiklabs-gcp-[\w-]+)", url)
+    m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
     return m.group(1) if m else None
+
 
 def extract_domain_from_service_url(s: str) -> str:
     s = (s or "").strip()
@@ -321,19 +367,24 @@ def extract_domain_from_service_url(s: str) -> str:
         return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
 
+
 def sanitize_filename(s: str) -> str:
     return re.sub(r"[^a-z0-9.\-]+", "_", s.lower()).strip("_") or "config"
 
+
 def _b64_pad(s: str) -> str:
     return s + "=" * ((4 - len(s) % 4) % 4) if s else s
+
 
 def darktunnel_decode(uri: str) -> dict:
     b64 = _b64_pad(uri.split("darktunnel://", 1)[1].strip())
     return json.loads(base64.b64decode(b64.encode("utf-8")).decode("utf-8"))
 
+
 def darktunnel_encode(data: dict) -> str:
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
+
 
 def build_darktunnel_uri_with_host(new_host: str) -> str:
     data = darktunnel_decode(DARKTUNNEL_BASE_URI)
@@ -348,14 +399,17 @@ def build_darktunnel_uri_with_host(new_host: str) -> str:
             stack.extend(v for v in cur if isinstance(v, (dict, list)))
     return darktunnel_encode(data)
 
+
 def build_vless(domain: str) -> str:
     return VLESS_TEMPLATE.format(domain=domain)
+
 
 def build_json(domain: str) -> str:
     return JSON_TEMPLATE.replace("__DOMAIN__", domain)
 
+
 # ═══════════════════════════════════════════════════════════════════════════
-# STEALTH BROWSER (Shared instance + fresh context per task)
+# STEALTH BROWSER
 # ═══════════════════════════════════════════════════════════════════════════
 STEALTH_JS = r"""
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -377,15 +431,28 @@ WebGLRenderingContext.prototype.getParameter = function (p) {
 };
 """
 
+
 class BrowserManager:
     _pw      = None
     _browser = None
-    _lock    = asyncio.Lock()
+    _lock: Optional[asyncio.Lock] = None  # lazy init لتجنب مشاكل loop binding
+
+    @classmethod
+    def _get_lock(cls):
+        if cls._lock is None:
+            cls._lock = asyncio.Lock()
+        return cls._lock
 
     @classmethod
     async def _get(cls):
-        async with cls._lock:
-            if cls._browser is None:
+        async with cls._get_lock():
+            if cls._browser is None or not cls._browser.is_connected():
+                if cls._browser:
+                    try: await cls._browser.close()
+                    except Exception: pass
+                if cls._pw:
+                    try: await cls._pw.stop()
+                    except Exception: pass
                 cls._pw = await async_playwright().start()
                 cls._browser = await cls._pw.chromium.launch(
                     headless=Config.HEADLESS,
@@ -397,9 +464,10 @@ class BrowserManager:
                         "--disable-features=IsolateOrigins,site-per-process",
                         "--disable-gpu",
                         "--window-size=1366,768",
+                        "--single-process" if os.getenv("RAILWAY_ENVIRONMENT") else "--no-zygote",
                     ],
                 )
-                logger.info("Browser launched (stealth mode)")
+                logger.info("Browser launched (stealth)")
             return cls._browser
 
     @classmethod
@@ -419,19 +487,23 @@ class BrowserManager:
     @classmethod
     async def close(cls):
         if cls._browser:
-            try:    await cls._browser.close()
-            except: pass
+            try: await cls._browser.close()
+            except Exception: pass
         if cls._pw:
-            try:    await cls._pw.stop()
-            except: pass
+            try: await cls._pw.stop()
+            except Exception: pass
         cls._browser = None
-        cls._pw      = None
+        cls._pw = None
+
 
 # ═══════════════════════════════════════════════════════════════════════════
-# TELEGRAM CLIENT
+# TELEGRAM CLIENT & DB
 # ═══════════════════════════════════════════════════════════════════════════
+Config.ensure_dirs()
+
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
-db = Database(Config.DB_PATH) if False else None  # placeholder; assigned in main
+db: Optional[Database] = None  # يُنشأ في main()
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # FLOW CONTEXT
@@ -444,9 +516,7 @@ class FlowContext:
         self.task_id    = task_id
         self.authuser   = authuser
 
-# ═══════════════════════════════════════════════════════════════════════════
-# ERROR HANDLER (with screenshot)
-# ═══════════════════════════════════════════════════════════════════════════
+
 async def handle_error(flow: FlowContext, step_name: str, error_msg):
     logger.error(f"[{step_name}] {error_msg}")
     shot_path = None
@@ -457,8 +527,7 @@ async def handle_error(flow: FlowContext, step_name: str, error_msg):
         safe = str(error_msg)[:900]
         await client.send_file(
             flow.chat_id, shot_path,
-            caption=f"❌ خطأ في مرحلة: **{step_name}**\n\n`{safe}`",
-        )
+            caption=f"❌ خطأ في مرحلة: **{step_name}**\n\n`{safe}`")
     except Exception as e:
         logger.error(f"Failed to send screenshot: {e}")
         try:
@@ -467,11 +536,12 @@ async def handle_error(flow: FlowContext, step_name: str, error_msg):
             pass
     finally:
         if shot_path and os.path.exists(shot_path):
-            try:    os.remove(shot_path)
-            except: pass
+            try: os.remove(shot_path)
+            except Exception: pass
+
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SSO FLOW — STEPS
+# SSO STEPS
 # ═══════════════════════════════════════════════════════════════════════════
 async def step1_welcome_screen(flow: FlowContext):
     page = flow.page
@@ -486,6 +556,7 @@ async def step1_welcome_screen(flow: FlowContext):
         pass
     await page.wait_for_load_state("networkidle", timeout=60000)
 
+
 async def step2_tos_and_country(flow: FlowContext):
     page = flow.page
     try:
@@ -499,6 +570,7 @@ async def step2_tos_and_country(flow: FlowContext):
         await page.wait_for_load_state("domcontentloaded", timeout=60000)
     except Exception:
         logger.info("TOS page not shown — skipping.")
+
 
 async def step3_enable_api(flow: FlowContext):
     page = flow.page
@@ -518,6 +590,7 @@ async def step3_enable_api(flow: FlowContext):
     except Exception as e:
         raise Exception(f"فشل تفعيل Cloud Run API: {e}")
 
+
 async def step4_create_cloud_run(flow: FlowContext):
     page = flow.page
     url = (f"https://console.cloud.google.com/run/create"
@@ -529,7 +602,7 @@ async def step4_create_cloud_run(flow: FlowContext):
         label = page.get_by_text("Container Image URL").first
         await label.click()
         await page.wait_for_timeout(500)
-        await page.keyboard.type("docker.io/ajndjd2/ahmed-vip1", delay=40)
+        await page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=40)
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
@@ -547,6 +620,7 @@ async def step4_create_cloud_run(flow: FlowContext):
     except Exception as e:
         raise Exception(f"فشل إعداد/إنشاء الخدمة: {e}")
 
+
 async def step5_get_deployed_url(flow: FlowContext) -> str:
     page = flow.page
     loc = page.locator('a[href*="run.app"]')
@@ -555,6 +629,7 @@ async def step5_get_deployed_url(flow: FlowContext) -> str:
     if not href:
         raise Exception("لم أستطع قراءة رابط الخدمة المنشورة.")
     return href
+
 
 async def retry_step(flow: FlowContext, name: str, fn):
     last = None
@@ -567,52 +642,47 @@ async def retry_step(flow: FlowContext, name: str, fn):
             await asyncio.sleep(2 * (i + 1))
     raise last
 
+
 # ═══════════════════════════════════════════════════════════════════════════
-# OUTPUT GENERATORS
+# OUTPUT
 # ═══════════════════════════════════════════════════════════════════════════
 async def send_outputs(chat_id: int, domain: str):
-    # 1) VLESS link
     try:
-        await client.send_message(chat_id, f"🔗 **رابط VLESS:**\n`{build_vless(domain)}`")
+        await client.send_message(chat_id, f"🔗 **VLESS:**\n`{build_vless(domain)}`")
     except Exception as e:
         logger.warning(f"VLESS send failed: {e}")
 
-    # 2) JSON config
     try:
         payload = build_json(domain)
         bio = io.BytesIO(payload.encode("utf-8"))
         fname = f"v2ray-{sanitize_filename(domain)}.json"
         bio.name = fname
-        await client.send_file(
-            chat_id, bio, force_document=True,
-            attributes=[DocumentAttributeFilename(fname)],
-            caption=f"📄 ملف JSON — `{domain}`",
-        )
+        await client.send_file(chat_id, bio, force_document=True,
+                               attributes=[DocumentAttributeFilename(fname)],
+                               caption=f"📄 JSON — `{domain}`")
     except Exception as e:
         logger.warning(f"JSON send failed: {e}")
 
-    # 3) DarkTunnel file
     try:
         uri = build_darktunnel_uri_with_host(domain)
         bio = io.BytesIO(uri.encode("utf-8"))
         fname = f"زين و اسيا مجاني - {sanitize_filename(domain)}.dark"
         bio.name = fname
-        await client.send_file(
-            chat_id, bio, force_document=True,
-            attributes=[DocumentAttributeFilename(fname)],
-            caption=f"🌑 ملف DarkTunnel — `{domain}`",
-        )
+        await client.send_file(chat_id, bio, force_document=True,
+                               attributes=[DocumentAttributeFilename(fname)],
+                               caption=f"🌑 DarkTunnel — `{domain}`")
     except Exception as e:
         logger.warning(f"DarkTunnel send failed: {e}")
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TASK PROCESSOR
 # ═══════════════════════════════════════════════════════════════════════════
 async def process_task(task: Dict[str, Any]):
-    tid      = task["id"]
-    chat_id  = task["chat_id"]
-    sso_url  = task["sso_url"]
-    project  = extract_project_id(sso_url)
+    tid     = task["id"]
+    chat_id = task["chat_id"]
+    sso_url = task["sso_url"]
+    project = extract_project_id(sso_url)
 
     if not project:
         await client.send_message(chat_id, "❌ الرابط لا يحتوي على Project ID صالح.")
@@ -621,10 +691,8 @@ async def process_task(task: Dict[str, Any]):
         return
 
     await db.update_task(tid, project_id=project)
-    await client.send_message(
-        chat_id,
-        f"⚙️ بدء المعالجة…\n📦 `{project}`\n🆔 المهمة: #{tid}"
-    )
+    await client.send_message(chat_id,
+        f"⚙️ بدء المعالجة…\n📦 `{project}`\n🆔 #{tid}")
 
     ctx = None
     flow = None
@@ -633,20 +701,18 @@ async def process_task(task: Dict[str, Any]):
         page = await ctx.new_page()
         flow = FlowContext(page, chat_id, project, tid)
 
-        await retry_step(flow, "welcome",       step1_welcome_screen)
-        await retry_step(flow, "tos",           step2_tos_and_country)
-        await retry_step(flow, "enable_api",    step3_enable_api)
-        await retry_step(flow, "create_run",    step4_create_cloud_run)
+        await retry_step(flow, "welcome",    step1_welcome_screen)
+        await retry_step(flow, "tos",        step2_tos_and_country)
+        await retry_step(flow, "enable_api", step3_enable_api)
+        await retry_step(flow, "create_run", step4_create_cloud_run)
         deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
 
         domain = extract_domain_from_service_url(deploy_url)
         logger.info(f"Task #{tid} → deployed: {domain}")
 
         await send_outputs(chat_id, domain)
-        await client.send_message(
-            chat_id,
-            f"✅ **تم النشر بنجاح**\n🌐 `{domain}`\n🆔 المهمة: #{tid}"
-        )
+        await client.send_message(chat_id,
+            f"✅ **تم النشر**\n🌐 `{domain}`\n🆔 #{tid}")
         await db.update_task(tid, status="done", deploy_url=deploy_url,
                              finished_at=datetime.utcnow().isoformat())
     except Exception as e:
@@ -657,11 +723,12 @@ async def process_task(task: Dict[str, Any]):
                              finished_at=datetime.utcnow().isoformat())
     finally:
         if ctx:
-            try:    await ctx.close()
-            except: pass
+            try: await ctx.close()
+            except Exception: pass
+
 
 # ═══════════════════════════════════════════════════════════════════════════
-# WORKER (Queue)
+# WORKER
 # ═══════════════════════════════════════════════════════════════════════════
 async def worker(name: int):
     logger.info(f"Worker-{name} started")
@@ -671,39 +738,42 @@ async def worker(name: int):
             if not task:
                 await asyncio.sleep(3)
                 continue
-            logger.info(f"Worker-{name} picked task #{task['id']}")
+            logger.info(f"Worker-{name} → task #{task['id']}")
             try:
                 await process_task(task)
             except Exception as e:
                 logger.exception(f"Worker-{name} task crashed")
-                await db.update_task(task["id"], status="failed",
-                                     error=str(e)[:1000],
-                                     finished_at=datetime.utcnow().isoformat())
+                try:
+                    await db.update_task(task["id"], status="failed",
+                                         error=str(e)[:1000],
+                                         finished_at=datetime.utcnow().isoformat())
+                except Exception:
+                    pass
         except asyncio.CancelledError:
             break
         except Exception:
             logger.exception("Worker loop error")
             await asyncio.sleep(5)
 
+
 # ═══════════════════════════════════════════════════════════════════════════
-# BOT HANDLERS
+# HANDLERS
 # ═══════════════════════════════════════════════════════════════════════════
 WELCOME_TEXT = (
     "👋 أهلاً {name}!\n\n"
-    "🤖 **بوت Cloud Run PRO**\n"
+    "🤖 **Cloud Run PRO**\n"
     "أرسل رابط SSO من Qwiklabs وسأتولى الباقي.\n\n"
-    "🔗 الصيغة المدعومة:\n"
-    "`https://www.cloudskillsboost.google/...qwiklabs-gcp-xxxx...`"
+    "🔗 الصيغة:\n`https://www.cloudskillsboost.google/...qwiklabs-gcp-xxxx...`"
 )
 
 HELP_TEXT = (
     "📖 **الأوامر**\n"
-    "/start  — بدء\n"
-    "/help   — المساعدة\n"
+    "/start  — بدء\n/help   — مساعدة\n"
     "/stats  — إحصائيات (مشرف)\n"
-    "/broadcast <نص> — إذاعة (مشرف)\n"
+    "/broadcast <نص> (مشرف)\n"
     "/block <id> | /unblock <id> (مشرف)\n"
 )
+
 
 @client.on(events.NewMessage(pattern=r"^/start$"))
 async def cmd_start(event):
@@ -712,12 +782,13 @@ async def cmd_start(event):
     btns = [[Button.url("📢 القناة", "https://t.me/AM2_D3")]]
     if u.id in Config.ADMIN_IDS:
         btns.append([Button.inline("📊 إحصائيات", b"stats")])
-    await event.respond(WELCOME_TEXT.format(name=u.first_name or "صديقي"),
-                        buttons=btns)
+    await event.respond(WELCOME_TEXT.format(name=u.first_name or "صديقي"), buttons=btns)
+
 
 @client.on(events.NewMessage(pattern=r"^/help$"))
 async def cmd_help(event):
     await event.respond(HELP_TEXT)
+
 
 @client.on(events.NewMessage(pattern=r"^/stats$"))
 async def cmd_stats(event):
@@ -730,8 +801,8 @@ async def cmd_stats(event):
         f"📋 المهام: {s['tasks']}\n"
         f"✅ ناجحة: {s['ok']}\n"
         f"❌ فاشلة: {s['failed']}\n"
-        f"⏳ معلقة: {s['pending']}"
-    )
+        f"⏳ معلقة: {s['pending']}")
+
 
 @client.on(events.NewMessage(pattern=r"^/broadcast(?:\s+(.+))?$"))
 async def cmd_broadcast(event):
@@ -744,48 +815,48 @@ async def cmd_broadcast(event):
     ok = fail = 0
     for uid in ids:
         try:
-            await client.send_message(uid, m)
-            ok += 1
+            await client.send_message(uid, m); ok += 1
         except Exception:
             fail += 1
         await asyncio.sleep(0.15)
-    await event.respond(f"📢 تم الإرسال: ✅ {ok} | ❌ {fail}")
+    await event.respond(f"📢 ✅ {ok} | ❌ {fail}")
+
 
 @client.on(events.NewMessage(pattern=r"^/block\s+(\d+)$"))
 async def cmd_block(event):
     if event.sender_id not in Config.ADMIN_IDS:
         return
-    uid = int(event.pattern_match.group(1))
-    await db.set_blocked(uid, True)
-    await event.respond(f"🚫 تم حظر: `{uid}`")
+    await db.set_blocked(int(event.pattern_match.group(1)), True)
+    await event.respond(f"🚫 محظور: `{event.pattern_match.group(1)}`")
+
 
 @client.on(events.NewMessage(pattern=r"^/unblock\s+(\d+)$"))
 async def cmd_unblock(event):
     if event.sender_id not in Config.ADMIN_IDS:
         return
-    uid = int(event.pattern_match.group(1))
-    await db.set_blocked(uid, False)
-    await event.respond(f"✅ تم رفع الحظر: `{uid}`")
+    await db.set_blocked(int(event.pattern_match.group(1)), False)
+    await event.respond(f"✅ رُفع الحظر: `{event.pattern_match.group(1)}`")
+
 
 @client.on(events.CallbackQuery(data=b"stats"))
 async def cb_stats(event):
     if event.sender_id not in Config.ADMIN_IDS:
         return await event.answer("غير مصرح", alert=True)
     s = await db.stats()
-    txt = (f"📊 المستخدمون: {s['users']}\n"
-           f"📋 المهام: {s['tasks']}\n"
-           f"✅ {s['ok']} | ❌ {s['failed']} | ⏳ {s['pending']}")
-    await event.edit(txt)
+    await event.edit(f"📊 المستخدمون: {s['users']}\n"
+                     f"📋 المهام: {s['tasks']}\n"
+                     f"✅ {s['ok']} | ❌ {s['failed']} | ⏳ {s['pending']}")
 
-@client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and not e.raw_text.startswith("/")))
+
+@client.on(events.NewMessage(
+    func=lambda e: e.is_private and e.raw_text and not e.raw_text.startswith("/")))
 async def on_sso_message(event):
     text = event.raw_text.strip()
-    sso  = None
+    sso = None
     for token in text.split():
-        if any(k in token for k in ("qwiklabs", "cloudskillsboost", "google")):
-            if extract_project_id(token):
-                sso = token
-                break
+        if extract_project_id(token):
+            sso = token
+            break
     if not sso:
         return
 
@@ -793,52 +864,85 @@ async def on_sso_message(event):
     await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
 
     if await db.is_blocked(u.id):
-        return await event.reply("🚫 أنت محظور من استخدام البوت.")
+        return await event.reply("🚫 أنت محظور.")
 
     if await db.has_active_task(u.id):
-        return await event.reply("⏳ لديك مهمة قيد المعالجة حالياً. انتظر انتهاءها.")
+        return await event.reply("⏳ لديك مهمة قيد المعالجة. انتظر.")
 
     tid = await db.create_task(u.id, event.chat_id, sso)
     project = extract_project_id(sso)
     await event.reply(
-        f"✅ **تم استلام الرابط!**\n"
-        f"📦 `{project}`\n"
-        f"🆔 المهمة: #{tid}\n"
-        f"⏳ سيتم معالجتها قريباً…"
-    )
+        f"✅ **تم الاستلام!**\n📦 `{project}`\n🆔 #{tid}\n⏳ قريباً…")
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════
 async def main():
     global db
+
+    # تحقق مبكر
+    if not Config.API_ID or Config.API_ID == 0:
+        logger.error("❌ API_ID غير مضبوط. أضف API_ID في متغيرات البيئة.")
+        sys.exit(1)
+    if not Config.ADMIN_IDS:
+        logger.warning("⚠️ ADMIN_IDS فارغ — أوامر المشرف معطلة. أضف ID حسابك.")
+
     Config.ensure_dirs()
     db = Database(Config.DB_PATH)
 
+    # استرجاع المهام العالقة
+    try:
+        n = await db.recover_stuck_tasks()
+        if n:
+            logger.info(f"♻️ استُرجع {n} مهمة عالقة إلى الطابور")
+    except Exception as e:
+        logger.warning(f"recover_stuck_tasks failed: {e}")
+
     start_health_server()
 
+    # بدء Telegram
     await client.start(bot_token=Config.BOT_TOKEN)
     me = await client.get_me()
-    logger.info(f"Bot online: @{me.username}")
+    logger.info(f"✅ Bot online: @{me.username}")
 
-    # Notify admins
     for admin in Config.ADMIN_IDS:
         try:
             await client.send_message(admin, "🚀 Bot started successfully.")
         except Exception:
             pass
 
-    # Start workers
+    # Workers
     workers = [asyncio.create_task(worker(i)) for i in range(Config.WORKER_COUNT)]
     logger.info(f"{Config.WORKER_COUNT} worker(s) running")
 
+    # إيقاف نظيف على SIGTERM/SIGINT (Railway)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, AttributeError):
+            pass
+
+    run_task = asyncio.create_task(client.run_until_disconnected())
+    stop_task = asyncio.create_task(stop_event.wait())
+
     try:
-        await client.run_until_disconnected()
+        done, pending = await asyncio.wait(
+            {run_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+            try: await p
+            except (asyncio.CancelledError, Exception): pass
     finally:
         for w in workers:
             w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         await BrowserManager.close()
-        logger.info("Shutdown complete.")
+        try: await client.disconnect()
+        except Exception: pass
+        logger.info("🛑 Shutdown complete.")
 
 
 if __name__ == "__main__":
@@ -848,3 +952,4 @@ if __name__ == "__main__":
         print("\nInterrupted.")
     except Exception:
         traceback.print_exc()
+        sys.exit(1)
