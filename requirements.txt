@@ -1,2 +1,2 @@
-telethon
-playwright
+telethon>=1.36.0
+playwright>=1.44.0
