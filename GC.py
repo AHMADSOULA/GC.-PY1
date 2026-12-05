@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — ULTIMATE PRO
-=========================================
+Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Auto-Restart Browser)
+===============================================================
+- ✅ إغلاق المتصفح بالكامل بعد كل عملية (نجحت أو فشلت) لتفريغ الذاكرة.
 - ✅ الأوقات الدقيقة بناءً على الجدول (15s, 6s, etc.)
 - ✅ تعديل نفس الرسالة وإرفاق صورة لكل مرحلة (Live Screenshots)
-- ✅ كشف الحسابات المعطلة والمحذوفة والتوقف في accounts.google.com
+- ✅ كشف الحسابات المعطلة والمحذوفة
 - ✅ تخطي تفعيل API إذا كان مفعلاً مسبقاً
-- ✅ عدم إرسال رسائل جديدة عند الفشل (تحديث الرسالة فقط)
 """
 
 import asyncio
@@ -61,8 +61,8 @@ class Config:
     LOG_DIR        = str(Path("logs").absolute())
 
     HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
-    MAX_RETRIES  = int(_env("MAX_RETRIES", "2")) # تقليل المحاولات لتجنب التعليق
-    WORKER_COUNT = int(_env("WORKER_COUNT", "1"))
+    MAX_RETRIES  = int(_env("MAX_RETRIES", "2")) 
+    WORKER_COUNT = int(_env("WORKER_COUNT", "1")) # يجب أن يبقى 1 لضمان عمل إعادة التشغيل بشكل صحيح
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     @classmethod
@@ -223,6 +223,7 @@ class BrowserManager:
     def _get_lock(cls):
         if cls._lock is None: cls._lock = asyncio.Lock()
         return cls._lock
+        
     @classmethod
     async def _get(cls):
         async with cls._get_lock():
@@ -234,25 +235,35 @@ class BrowserManager:
                     try: await cls._pw.stop()
                     except: pass
                 cls._pw = await async_playwright().start()
-                cls._browser = await cls._pw.chromium.launch(headless=Config.HEADLESS, args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
+                cls._browser = await cls._pw.chromium.launch(headless=Config.HEADLESS, args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"])
             return cls._browser
+
     @classmethod
     async def new_context(cls):
         browser = await cls._get()
         ctx = await browser.new_context(viewport={"width": 1366, "height": 768}, user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
         await ctx.add_init_script(STEALTH_JS)
         return ctx
+
     @classmethod
-    async def close(cls):
-        if cls._browser: await cls._browser.close()
-        if cls._pw: await cls._pw.stop()
+    async def full_restart(cls):
+        """إغلاق المتصفح بالكامل وتدمير الذاكرة لإعادة التشغيل النظيف"""
+        logger.info("🔄 إعادة تشغيل المتصفح (تفريغ الذاكرة)...")
+        if cls._browser:
+            try: await cls._browser.close()
+            except Exception as e: logger.warning(f"Error closing browser: {e}")
+        if cls._pw:
+            try: await cls._pw.stop()
+            except Exception as e: logger.warning(f"Error stopping playwright: {e}")
+        cls._browser, cls._pw = None, None
+        await asyncio.sleep(1) # انتظار بسيط لتحرير الموارد
 
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (Live Screenshots & No Redirect)
+# FLOW CONTEXT
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -283,34 +294,30 @@ class FlowContext:
         self.last_update = time.time()
 
     async def check_account_status(self):
-        """التحقق من الحساب المعطل أو التوقف في accounts.google.com"""
         url = self.page.url
         if "accounts.google.com" in url:
-            await asyncio.sleep(3) # ننتظر قليلاً لعل الصفحة تكمل تحميل
+            await asyncio.sleep(3)
             content = await self.page.content()
             content = content.lower()
-            if any(w in content for w in ["disabled", "suspended", "deleted", "couldn't find your google account"]):
+            if any(w in content for w in ["disabled", "suspended", "deleted", "couldn't find your google account", "couldn't sign you in"]):
                 raise AccountError("الحساب معطل أو محذوف. يرجى استخدام رابط SSO جديد.")
-            elif "signin" in url.lower() and "ServiceLogin" not in url:
-                 pass # قد يكون مجرد تسجيل دخول طبيعي
             else:
                 raise AccountError("توقف البوت عند واجهة Google Accounts. الحساب معطل أو الرابط منتهي الصلاحية.")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SSO STEPS (With Timings from Image)
+# SSO STEPS
 # ═══════════════════════════════════════════════════════════════════════════
 async def step1_welcome_screen(flow: FlowContext):
     await flow.update_status("⏳ **[1/9] جاري فتح الرابط والتحقق...**")
-    await flow.page.wait_for_timeout(3000) # 3s
-    
+    await flow.page.wait_for_timeout(3000)
     await flow.check_account_status()
     
     await flow.update_status("🔐 **[2/9] جاري تسجيل الدخول عبر Google SSO...**")
-    await flow.page.wait_for_timeout(6000) # 6s
+    await flow.page.wait_for_timeout(6000)
     await flow.check_account_status()
 
     await flow.update_status("👋 **[3/9] جاري تجاوز شاشة الترحيب...**")
-    await flow.page.wait_for_timeout(15000) # 15s
+    await flow.page.wait_for_timeout(15000)
     await flow.page.keyboard.press("Enter")
     try:
         btn = flow.page.locator("text='I understand'")
@@ -319,7 +326,7 @@ async def step1_welcome_screen(flow: FlowContext):
 
 async def step2_tos_and_country(flow: FlowContext):
     await flow.update_status("📜 **[4/9] جاري قبول الشروط والأحكام...**")
-    await flow.page.wait_for_timeout(15000) # 15s
+    await flow.page.wait_for_timeout(15000)
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
         await agree.wait_for(state="visible", timeout=10000)
@@ -329,14 +336,14 @@ async def step2_tos_and_country(flow: FlowContext):
         if await boxes.count() > 1: await boxes.nth(1).click()
         await agree.click()
         await flow.page.wait_for_load_state("networkidle", timeout=60000)
-        await flow.page.wait_for_timeout(6000) # 6s
+        await flow.page.wait_for_timeout(6000)
     except Exception: pass
 
 async def step3_enable_api(flow: FlowContext):
     await flow.update_status(f"🔌 **[5/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
     await flow.page.goto(url, wait_until="networkidle", timeout=90000)
-    await flow.page.wait_for_timeout(15000) # 15s
+    await flow.page.wait_for_timeout(15000)
     await flow.check_account_status()
 
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
@@ -349,7 +356,6 @@ async def step3_enable_api(flow: FlowContext):
             await enable.click()
             await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
         elif await manage.is_visible():
-            # إذا كان مفعلاً، نتخطى ونكمل
             await flow.update_status("⏩ **[5/9] الـ API مفعل مسبقاً، جاري التخطي...**")
     except Exception as e:
         raise Exception(f"فشل تفعيل API: {e}")
@@ -358,7 +364,7 @@ async def step4_create_cloud_run(flow: FlowContext):
     await flow.update_status(f"🚀 **[6/9] جاري إنشاء الخدمة...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
-    await flow.page.wait_for_timeout(15000) # 15s
+    await flow.page.wait_for_timeout(15000)
 
     try:
         label = flow.page.get_by_text("Container Image URL").first
@@ -368,14 +374,14 @@ async def step4_create_cloud_run(flow: FlowContext):
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
-    await flow.page.wait_for_timeout(6000) # 6s
+    await flow.page.wait_for_timeout(6000)
     try:
         await flow.page.get_by_role("radio", name="Allow public access").click()
         await flow.page.get_by_role("radio", name="Instance-based").click()
         try: await flow.page.get_by_role("button", name="Hide").click(timeout=2000)
         except: pass
         await flow.page.keyboard.press("End")
-        await flow.page.wait_for_timeout(2000) # 2s
+        await flow.page.wait_for_timeout(2000)
         await flow.page.get_by_role("button", name="Create").click(force=True)
     except Exception as e:
         raise Exception(f"فشل إعداد الخدمة: {e}")
@@ -392,7 +398,7 @@ async def retry_step(flow: FlowContext, name: str, fn):
     last = None
     for i in range(Config.MAX_RETRIES):
         try: return await fn(flow)
-        except AccountError as ae: raise ae # لا نعيد المحاولة إذا كان الحساب معطلاً
+        except AccountError as ae: raise ae
         except Exception as e:
             last = e
             logger.warning(f"[retry {i+1}/{Config.MAX_RETRIES}] {name}: {e}")
@@ -457,9 +463,12 @@ async def process_task(task: Dict[str, Any]):
         if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`")
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
+        # 1. إغلاق الصفحة
         if ctx:
             try: await ctx.close()
             except: pass
+        # 2. تدمير المتصفح بالكامل وتفريغ الذاكرة (سيعمل فقط إذا كان WORKER_COUNT = 1)
+        await BrowserManager.full_restart()
 
 # ═══════════════════════════════════════════════════════════════════════════
 # WORKER & HANDLERS
@@ -524,7 +533,7 @@ async def main():
     finally:
         for w in workers: w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        await BrowserManager.close()
+        await BrowserManager.full_restart()
         try: await client.disconnect()
         except: pass
 
