@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Smart Login)
-======================================================
-- ✅ فحص ذكي لصفحة الدخول (يضغط Next ويطلب الباسورد قبل الحكم على الحساب).
-- ✅ كشف دقيق لرسالة "Verify it's you" وزر إعادة المحاولة.
-- ✅ إغلاق المتصفح وتدمير الجلسة بالكامل عند إعادة المحاولة.
-- ✅ تطبيق كل تقنيات التخفي لمنع حظر الـ IP.
+Cloud Run Auto-Deploy Bot — ULTIMATE FIX
+========================================
+- ✅ زر إلغاء وإعادة محاولة في كل رسالة.
+- ✅ كشف التشتت (إذا ضاعت الصفحة أو ظهرت حماية جوجل يتوقف فوراً).
+- ✅ رسالة واحدة تتحدث مع الصور (Live Status).
+- ✅ إغلاق المتصفح بالكامل لتفريغ الذاكرة بعد كل عملية.
 """
 
 import asyncio
@@ -98,6 +98,7 @@ DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZ
 
 class AccountError(Exception): pass
 class GoogleVerifyError(Exception): pass
+class TaskCancelledError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
@@ -169,10 +170,6 @@ class Database:
         async with self._lock:
             with self._tx() as c: return bool(c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()[0])
 
-    async def set_blocked(self, uid, blocked):
-        async with self._lock:
-            with self._tx() as c: c.execute("UPDATE users SET is_blocked=? WHERE user_id=?", (1 if blocked else 0, uid))
-
     async def create_task(self, uid, chat_id, msg_id, url):
         async with self._lock:
             with self._tx() as c:
@@ -196,6 +193,12 @@ class Database:
         sets, vals = ", ".join(f"{k}=?" for k in fields), list(fields.values()) + [tid]
         async with self._lock:
             with self._tx() as c: c.execute(f"UPDATE tasks SET {sets} WHERE id=?", vals)
+            
+    async def get_task_status(self, tid) -> str:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+                return r["status"] if r else "unknown"
 
     async def recover_stuck_tasks(self):
         async with self._lock:
@@ -226,12 +229,6 @@ window.navigator.permissions.query = (parameters) => (
         Promise.resolve({ state: Notification.permission }) :
         originalQuery(parameters)
 );
-const getParameter = WebGLRenderingContext.prototype.getParameter;
-WebGLRenderingContext.prototype.getParameter = function(parameter) {
-    if (parameter === 37445) return 'Intel Inc.';
-    if (parameter === 37446) return 'Intel Iris OpenGL Engine';
-    return getParameter(parameter);
-};
 """
 
 class BrowserManager:
@@ -254,11 +251,7 @@ class BrowserManager:
                 cls._pw = await async_playwright().start()
                 cls._browser = await cls._pw.chromium.launch(
                     headless=Config.HEADLESS, 
-                    args=[
-                        "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", 
-                        "--disable-gpu", "--disable-blink-features=AutomationControlled",
-                        "--disable-infobars", "--window-position=0,0", "--ignore-certificate-errors", "--window-size=1920,1080"
-                    ]
+                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled", "--window-size=1920,1080"]
                 )
             return cls._browser
 
@@ -289,8 +282,6 @@ Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
 
-waiting_for_password: Dict[int, asyncio.Queue] = {}
-
 # ═══════════════════════════════════════════════════════════════════════════
 # FLOW CONTEXT
 # ═══════════════════════════════════════════════════════════════════════════
@@ -300,8 +291,20 @@ class FlowContext:
         self.task_id, self.msg_id, self.authuser = task_id, msg_id, "0"
         self.last_update = 0
 
+    async def check_cancel(self):
+        """التحقق مما إذا قام المستخدم بالضغط على زر الإلغاء"""
+        status = await db.get_task_status(self.task_id)
+        if status == "cancelled":
+            raise TaskCancelledError("تم إلغاء العملية بواسطة المستخدم.")
+
     async def update_status(self, text: str, take_screenshot: bool = True, buttons=None):
+        await self.check_cancel() # التحقق من الإلغاء قبل كل تحديث
         if not self.msg_id: return
+        
+        # الأزرار الافتراضية (إلغاء)
+        if buttons is None:
+            buttons = [[Button.inline("❌ إلغاء العملية", data=f"cancel_{self.task_id}".encode())]]
+
         now = time.time()
         if now - self.last_update < 2:
             await asyncio.sleep(2 - (now - self.last_update))
@@ -321,71 +324,26 @@ class FlowContext:
             except: pass
         self.last_update = time.time()
 
-    async def ask_password(self) -> str:
-        q = asyncio.Queue()
-        waiting_for_password[self.chat_id] = q
-        await client.send_message(self.chat_id, "🔐 **جوجل تطلب كلمة المرور لهذا الحساب.**\n\n⏳ يرجى إرسال كلمة المرور الآن (لديك دقيقتان):")
-        try:
-            return await asyncio.wait_for(q.get(), timeout=120)
-        except asyncio.TimeoutError:
-            raise Exception("انتهى وقت الانتظار (دقيقتان). يرجى إرسال رابط SSO جديد.")
-        finally:
-            waiting_for_password.pop(self.chat_id, None)
+    async def check_url_integrity(self):
+        """التأكد من أن البوت لم يضل الطريق ويعود لصفحة التحقق"""
+        url = self.page.url
+        if "accounts.google.com" in url:
+            content = (await self.page.content()).lower()
+            if "verify it's you" in content or "2-step verification" in content:
+                raise GoogleVerifyError("جوجل تطلب التحقق من الهوية (Verify it's you). البوت لا يستطيع تجاوزها.")
+            elif "couldn't find your google account" in content or "couldn't sign you in" in content:
+                raise AccountError("الحساب معطل أو محذوف من Qwiklabs.")
+            else:
+                # إذا كان مجرد تحويل لصفحة الدخول، ننتظر قليلاً
+                pass
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SSO STEPS
 # ═══════════════════════════════════════════════════════════════════════════
-async def step0_handle_login(flow: FlowContext):
-    """يتحقق من صفحة الدخول بذكاء ولا يتوقف إلا إذا تأكد أن الحساب محذوف فعلاً"""
-    page = flow.page
-    if "accounts.google.com" not in page.url:
-        return
-
-    await flow.update_status("🔍 **جاري فحص صفحة الدخول...**")
-    await page.wait_for_timeout(3000)
-
-    # 1. هل الحساب محذوف فعلاً؟ (نبحث عن نص الخطأ الصريح)
-    if await page.locator("text='Couldn't find your Google Account'").count() > 0 or \
-       await page.locator("text='تعذر العثور على حسابك في Google'").count() > 0:
-        raise AccountError("الحساب غير موجود أو تم حذفه من Qwiklabs.")
-
-    # 2. هل جوجل تطلب التحقق (Verify it's you)؟
-    content = (await page.content()).lower()
-    if "verify it's you" in content or "2-step verification" in content:
-        raise GoogleVerifyError("جوجل تطلب التحقق من الهوية.")
-
-    # 3. إذا كانت صفحة الإيميل، نضغط على Next
-    next_btn = page.locator("#identifierNext, button:has-text('Next'), button:has-text('التالي')")
-    if await next_btn.count() > 0 and await next_btn.first.is_visible():
-        await flow.update_status("👉 **جاري الضغط على (التالي)...**")
-        await next_btn.first.click()
-        await page.wait_for_timeout(5000)
-        
-    # 4. إذا ظهرت صفحة كلمة المرور، نطلبها من المستخدم
-    pwd_input = page.locator("input[type='password']")
-    if await pwd_input.count() > 0 and await pwd_input.first.is_visible():
-        pwd = await flow.ask_password()
-        await flow.update_status("🔐 **جاري إدخال كلمة المرور والتحقق...**")
-        await pwd_input.first.fill(pwd)
-        
-        pwd_next_btn = page.locator("#passwordNext, button:has-text('Next'), button:has-text('التالي')")
-        if await pwd_next_btn.count() > 0:
-            await pwd_next_btn.first.click()
-        else:
-            await page.keyboard.press("Enter")
-            
-        await page.wait_for_timeout(8000)
-
-        # التحقق من الأخطاء بعد إدخال الباسورد
-        content = (await page.content()).lower()
-        if "verify it's you" in content or "2-step verification" in content:
-            raise GoogleVerifyError("جوجل تطلب التحقق من الهوية (Verify it's you).")
-        if "wrong password" in content or "كلمة المرور غير صحيحة" in content:
-            raise AccountError("كلمة المرور غير صحيحة.")
-
 async def step1_welcome_screen(flow: FlowContext):
     await flow.update_status("⏳ **[1/9] جاري فتح الرابط والتحقق...**")
     await flow.page.wait_for_timeout(3000)
+    await flow.check_url_integrity()
     
     await flow.update_status("👋 **[2/9] جاري تجاوز شاشة الترحيب...**")
     await flow.page.wait_for_timeout(10000)
@@ -397,7 +355,7 @@ async def step1_welcome_screen(flow: FlowContext):
 
 async def step2_tos_and_country(flow: FlowContext):
     await flow.update_status("📜 **[3/9] جاري قبول الشروط والأحكام...**")
-    await flow.page.wait_for_timeout(10000)
+    await flow.page.wait_for_timeout(15000)
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
         await agree.wait_for(state="visible", timeout=10000)
@@ -414,7 +372,10 @@ async def step3_enable_api(flow: FlowContext):
     await flow.update_status(f"🔌 **[4/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
     await flow.page.goto(url, wait_until="networkidle", timeout=90000)
-    await flow.page.wait_for_timeout(10000)
+    await flow.page.wait_for_timeout(15000)
+    
+    # فحص التشتت بعد الانتقال
+    await flow.check_url_integrity()
 
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
     manage = flow.page.get_by_role("button", name=re.compile("Manage", re.I))
@@ -435,6 +396,9 @@ async def step4_create_cloud_run(flow: FlowContext):
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
     await flow.page.wait_for_timeout(15000)
+
+    # فحص التشتت
+    await flow.check_url_integrity()
 
     try:
         label = flow.page.get_by_text("Container Image URL").first
@@ -468,7 +432,7 @@ async def retry_step(flow: FlowContext, name: str, fn):
     last = None
     for i in range(Config.MAX_RETRIES):
         try: return await fn(flow)
-        except (AccountError, GoogleVerifyError) as ae: raise ae
+        except (AccountError, GoogleVerifyError, TaskCancelledError) as e: raise e
         except Exception as e:
             last = e
             if i < Config.MAX_RETRIES - 1:
@@ -515,9 +479,6 @@ async def process_task(task: Dict[str, Any]):
         await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
         await asyncio.sleep(3) 
         
-        # الفحص الذكي لصفحة الدخول
-        await step0_handle_login(flow)
-        
         await retry_step(flow, "welcome", step1_welcome_screen)
         await retry_step(flow, "tos", step2_tos_and_country)
         await retry_step(flow, "enable_api", step3_enable_api)
@@ -526,9 +487,13 @@ async def process_task(task: Dict[str, Any]):
 
         domain = extract_domain_from_service_url(deploy_url)
         
-        await flow.update_status(f"✅ **[9/9] تم النشر بنجاح!**\n\n🌐 `{domain}`\n\n⏳ جاري إرسال الملفات...")
+        await flow.update_status(f"✅ **[9/9] تم النشر بنجاح!**\n\n🌐 `{domain}`\n\n⏳ جاري إرسال الملفات...", buttons=[])
         await send_outputs(chat_id, domain)
         await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
+    
+    except TaskCancelledError:
+        logger.info(f"Task #{tid} was cancelled by user.")
+        if flow: await flow.update_status("🛑 **تم إلغاء العملية بناءً على طلبك.**", take_screenshot=False, buttons=[])
     
     except GoogleVerifyError as gve:
         logger.warning(f"Task #{tid} hit Google Verify wall.")
@@ -538,11 +503,11 @@ async def process_task(task: Dict[str, Any]):
     
     except AccountError as ae:
         logger.error(f"Account issue: {ae}")
-        if flow: await flow.update_status(f"🚫 **فشل الدخول:**\n\n{str(ae)}")
+        if flow: await flow.update_status(f"🚫 **فشل الدخول:**\n\n{str(ae)}", buttons=[])
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
-        if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`")
+        if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`", buttons=[])
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
         if ctx:
@@ -563,6 +528,12 @@ async def worker():
         except asyncio.CancelledError: break
         except Exception: await asyncio.sleep(5)
 
+@client.on(events.CallbackQuery(pattern=r"^cancel_(\d+)$"))
+async def on_cancel_button(event):
+    tid = int(event.pattern_match.group(1))
+    await db.update_task(tid, status="cancelled")
+    await event.edit("🛑 **تم إرسال أمر الإلغاء. سيتم إغلاق المتصفح وتوقف العملية فوراً...**", buttons=None)
+
 @client.on(events.CallbackQuery(pattern=r"^retry_(\d+)$"))
 async def on_retry_button(event):
     tid = int(event.pattern_match.group(1))
@@ -570,13 +541,6 @@ async def on_retry_button(event):
     await BrowserManager.full_restart()
     await db.update_task(tid, status="pending", error=None, started_at=None)
     await event.edit("✅ **تم مسح الجلسة. جاري إعادة المحاولة من جديد...**")
-
-@client.on(events.NewMessage(func=lambda e: e.is_private and e.chat_id in waiting_for_password))
-async def on_password_received(event):
-    if event.chat_id in waiting_for_password:
-        await waiting_for_password[event.chat_id].put(event.raw_text.strip())
-        await event.reply("✅ **تم استلام كلمة المرور. جاري المتابعة...**")
-        return
 
 @client.on(events.NewMessage(pattern=r"^/start$"))
 async def cmd_start(event):
