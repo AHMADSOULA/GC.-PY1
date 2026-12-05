@@ -3,6 +3,7 @@
 """
 Cloud Run Auto-Deploy Bot — ULTIMATE FIX (Original GC.py Stealth)
 ================================================================
+- ✅ إصلاح خطأ عدم وجود متصفح Chrome (استخدام Chromium الافتراضي).
 - ✅ استخدام launch_persistent_context وتقنيات التخفي من الملف الأصلي.
 - ✅ فحص ذكي للصفحة (لن ينتقل لخطوة جديدة إلا إذا كان في المكان الصحيح).
 - ✅ كشف فوري لصفحة الخطأ (Sign in / Couldn't find account).
@@ -423,7 +424,7 @@ async def process_task(task: Dict[str, Any]):
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
                 user_data_dir=temp_dir,
-                channel='chrome', # استخدام متصفح جوجل كروم الحقيقي
+                # تم إزالة channel='chrome' لأن Railway لا يدعمه
                 headless=Config.HEADLESS,
                 args=[
                     '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
@@ -509,7 +510,6 @@ async def on_cancel_button(event):
 async def on_retry_button(event):
     tid = int(event.pattern_match.group(1))
     await event.edit("🔄 **جاري مسح الجلسة وتدمير المتصفح...**")
-    # المتصفح سيدمر تلقائياً في الـ finally
     await db.update_task(tid, status="pending", error=None, started_at=None)
     await event.edit("✅ **تم مسح الجلسة. جاري إعادة المحاولة من جديد...**")
 
