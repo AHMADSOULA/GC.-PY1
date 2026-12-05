@@ -15,11 +15,11 @@ import shutil
 
 
 #===============================
-API_ID =  '35339972'
-API_HASH = 'fcbb29c0cdd4fbeb66ba017020e721cc'
-BOT_TOKEN = '9236914212:AAHCPtXSJ6LX25NRt1y9TrmMqIpsNmPjNCU'
+API_ID = ''
+API_HASH = ''
+BOT_TOKEN = ''
 
-client = TelegramClient('DDarkNetConfigs_1', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+client = TelegramClient('AM2_D3', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
 # ==========================================
 VLESS_TEMPLATE = (
@@ -473,7 +473,7 @@ async def start(event):
         "🔗 **الرابط:**\n"
         "https://www.skills.google/focuses/82384?parent=catalog\n\n"
 
-        "@DDarkNetConfigs_1"
+        "@AM2_D3"
     )
     await event.reply(welcome_msg)
 
