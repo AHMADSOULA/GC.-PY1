@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Advanced Stealth)
-===========================================================
-- ✅ تمويه متقدم لتجاوز حماية جوجل (Stealth JS & Context)
-- ✅ إبطاء وتيرة الفتح لمحاكاة الإنسان (Delays)
-- ✅ إغلاق المتصفح بالكامل بعد كل عملية لتفريغ الذاكرة
-- ✅ تعديل الرسالة الحية وإرفاق صور المراحل
+Cloud Run Auto-Deploy Bot — ULTIMATE PRO (Interactive Login)
+============================================================
+- ✅ الضغط التلقائي على Next في شاشة الدخول.
+- ✅ طلب كلمة المرور من المستخدم في تلغرام إذا لزم الأمر (Timeout 2min).
+- ✅ تمويه متقدم وإبطاء لتفادي حظر جوجل.
+- ✅ إغلاق المتصفح بالكامل بعد كل عملية لتفريغ الذاكرة.
 """
 
 import asyncio
@@ -61,7 +61,7 @@ class Config:
 
     HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
     MAX_RETRIES  = int(_env("MAX_RETRIES", "2")) 
-    WORKER_COUNT = 1 # يجب أن يبقى 1
+    WORKER_COUNT = 1 
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     @classmethod
@@ -214,7 +214,6 @@ def start_health_server():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     except: pass
 
-# تقنيات تمويه متقدمة جداً
 STEALTH_JS = r"""
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
@@ -226,12 +225,6 @@ window.navigator.permissions.query = (parameters) => (
         Promise.resolve({ state: Notification.permission }) :
         originalQuery(parameters)
 );
-const getParameter = WebGLRenderingContext.prototype.getParameter;
-WebGLRenderingContext.prototype.getParameter = function(parameter) {
-    if (parameter === 37445) return 'Intel Inc.';
-    if (parameter === 37446) return 'Intel Iris OpenGL Engine';
-    return getParameter(parameter);
-};
 """
 
 class BrowserManager:
@@ -252,35 +245,19 @@ class BrowserManager:
                     try: await cls._pw.stop()
                     except: pass
                 cls._pw = await async_playwright().start()
-                # إضافة أوامر إضافية لتجاوز فحص البوت
                 cls._browser = await cls._pw.chromium.launch(
                     headless=Config.HEADLESS, 
-                    args=[
-                        "--no-sandbox", 
-                        "--disable-setuid-sandbox", 
-                        "--disable-dev-shm-usage", 
-                        "--disable-gpu", 
-                        "--disable-blink-features=AutomationControlled",
-                        "--disable-infobars",
-                        "--window-position=0,0",
-                        "--ignore-certificate-errors",
-                        "--window-size=1920,1080"
-                    ]
+                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled", "--window-size=1920,1080"]
                 )
             return cls._browser
 
     @classmethod
     async def new_context(cls):
         browser = await cls._get()
-        # استخدام بصمة متصفح ويندوز حقيقي
         ctx = await browser.new_context(
             viewport={"width": 1920, "height": 1080}, 
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            locale="en-US",
-            timezone_id="America/New_York",
-            device_scale_factor=1,
-            is_mobile=False,
-            has_touch=False
+            locale="en-US", timezone_id="America/New_York", is_mobile=False, has_touch=False
         )
         await ctx.add_init_script(STEALTH_JS)
         return ctx
@@ -300,6 +277,9 @@ class BrowserManager:
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
+
+# متغير لحفظ المستخدمين الذين ينتظر البوت كلمة المرور منهم
+waiting_for_password: Dict[int, asyncio.Queue] = {}
 
 # ═══════════════════════════════════════════════════════════════════════════
 # FLOW CONTEXT
@@ -323,7 +303,7 @@ class FlowContext:
                 await self.page.screenshot(path=path, full_page=True)
                 await client.edit_message(self.chat_id, self.msg_id, text, file=path)
                 os.remove(path)
-            except Exception as e:
+            except Exception:
                 try: await client.edit_message(self.chat_id, self.msg_id, text)
                 except: pass
         else:
@@ -331,34 +311,78 @@ class FlowContext:
             except: pass
         self.last_update = time.time()
 
+    async def ask_password(self) -> str:
+        """طلب كلمة المرور من المستخدم والانتظار حتى يرسلها"""
+        q = asyncio.Queue()
+        waiting_for_password[self.chat_id] = q
+        
+        await client.send_message(self.chat_id, "🔐 **جوجل تطلب كلمة المرور لهذا الحساب.**\n\n⏳ يرجى إرسال كلمة المرور الآن (لديك دقيقتان):")
+        
+        try:
+            # ننتظر استلام كلمة المرور من تلغرام لمدة دقيقتين كحد أقصى
+            pwd = await asyncio.wait_for(q.get(), timeout=120)
+            return pwd
+        except asyncio.TimeoutError:
+            raise Exception("انتهى وقت الانتظار (دقيقتان). يرجى إرسال رابط SSO جديد.")
+        finally:
+            waiting_for_password.pop(self.chat_id, None)
+
     async def check_account_status(self):
         url = self.page.url
         if "accounts.google.com" in url:
             await asyncio.sleep(3)
             content = await self.page.content()
             content = content.lower()
-            # تحديث الرسالة لتناسب حظر السيرفرات
             if "couldn't sign you in" in content or "couldn't verify" in content:
-                raise AccountError("حظر أمني من جوجل (Google Security Block).\nسيرفر Railway لا يمر أحياناً من حماية جوجل. يرجى إعادة المحاولة برابط جديد.")
+                raise AccountError("حظر أمني من جوجل (Google Security Block).\nيرجى المحاولة برابط جديد.")
             elif any(w in content for w in ["disabled", "suspended", "deleted"]):
                 raise AccountError("الحساب معطل أو محذوف من قبل Qwiklabs.")
-            else:
-                raise AccountError("توقف البوت عند واجهة Google Accounts. الرابط منتهي أو الحساب به مشكلة.")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SSO STEPS
 # ═══════════════════════════════════════════════════════════════════════════
+async def step0_handle_login(flow: FlowContext):
+    """التعامل مع شاشة تسجيل الدخول إذا ظهرت"""
+    page = flow.page
+    if "accounts.google.com" not in page.url:
+        return
+
+    # 1. البحث عن زر "التالي" (Next) في شاشة الإيميل
+    next_btn = page.locator("#identifierNext, button:has-text('Next'), button:has-text('التالي')")
+    if await next_btn.count() > 0 and await next_btn.first.is_visible():
+        await flow.update_status("👉 **جاري الضغط على (التالي) في صفحة الدخول...**")
+        await next_btn.first.click()
+        await page.wait_for_timeout(5000)
+
+    # 2. البحث عن حقل كلمة المرور (إذا ظهر)
+    pwd_input = page.locator("input[type='password']")
+    if await pwd_input.count() > 0 and await pwd_input.first.is_visible():
+        # طلب كلمة المرور من المستخدم
+        pwd = await flow.ask_password()
+        
+        await flow.update_status("🔐 **جاري إدخال كلمة المرور والتحقق...**")
+        await pwd_input.first.fill(pwd)
+        
+        pwd_next_btn = page.locator("#passwordNext, button:has-text('Next'), button:has-text('التالي')")
+        if await pwd_next_btn.count() > 0:
+            await pwd_next_btn.first.click()
+        else:
+            await page.keyboard.press("Enter")
+            
+        await page.wait_for_timeout(8000) # انتظار انتهاء التحقق
+
+        # التحقق من أن كلمة المرور لم تكن خاطئة
+        error_msg = page.locator("text='Wrong password', text='كلمة المرور غير صحيحة', text='Couldn\\'t find your Google Account'")
+        if await error_msg.count() > 0 and await error_msg.first.is_visible():
+            raise AccountError("كلمة المرور غير صحيحة. يرجى إعادة المحاولة.")
+
 async def step1_welcome_screen(flow: FlowContext):
     await flow.update_status("⏳ **[1/9] جاري فتح الرابط والتحقق...**")
     await flow.page.wait_for_timeout(3000)
     await flow.check_account_status()
     
-    await flow.update_status("🔐 **[2/9] جاري تسجيل الدخول عبر Google SSO...**")
-    await flow.page.wait_for_timeout(6000)
-    await flow.check_account_status()
-
-    await flow.update_status("👋 **[3/9] جاري تجاوز شاشة الترحيب...**")
-    await flow.page.wait_for_timeout(15000)
+    await flow.update_status("👋 **[2/9] جاري تجاوز شاشة الترحيب...**")
+    await flow.page.wait_for_timeout(10000)
     await flow.page.keyboard.press("Enter")
     try:
         btn = flow.page.locator("text='I understand'")
@@ -366,8 +390,8 @@ async def step1_welcome_screen(flow: FlowContext):
     except: pass
 
 async def step2_tos_and_country(flow: FlowContext):
-    await flow.update_status("📜 **[4/9] جاري قبول الشروط والأحكام...**")
-    await flow.page.wait_for_timeout(15000)
+    await flow.update_status("📜 **[3/9] جاري قبول الشروط والأحكام...**")
+    await flow.page.wait_for_timeout(10000)
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
         await agree.wait_for(state="visible", timeout=10000)
@@ -381,10 +405,10 @@ async def step2_tos_and_country(flow: FlowContext):
     except Exception: pass
 
 async def step3_enable_api(flow: FlowContext):
-    await flow.update_status(f"🔌 **[5/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🔌 **[4/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
     await flow.page.goto(url, wait_until="networkidle", timeout=90000)
-    await flow.page.wait_for_timeout(15000)
+    await flow.page.wait_for_timeout(10000)
     await flow.check_account_status()
 
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
@@ -397,12 +421,12 @@ async def step3_enable_api(flow: FlowContext):
             await enable.click()
             await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
         elif await manage.is_visible():
-            await flow.update_status("⏩ **[5/9] الـ API مفعل مسبقاً، جاري التخطي...**")
+            await flow.update_status("⏩ **[4/9] الـ API مفعل مسبقاً، جاري التخطي...**")
     except Exception as e:
         raise Exception(f"فشل تفعيل API: {e}")
 
 async def step4_create_cloud_run(flow: FlowContext):
-    await flow.update_status(f"🚀 **[6/9] جاري إنشاء الخدمة...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🚀 **[5/9] جاري إنشاء الخدمة...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
     await flow.page.wait_for_timeout(15000)
@@ -428,7 +452,7 @@ async def step4_create_cloud_run(flow: FlowContext):
         raise Exception(f"فشل إعداد الخدمة: {e}")
 
 async def step5_get_deployed_url(flow: FlowContext) -> str:
-    await flow.update_status(f"⏳ **[7/9] جاري انتظار النشر واستخراج الرابط...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"⏳ **[6/9] جاري انتظار النشر واستخراج الرابط...**\n📦 `{flow.project_id}`")
     loc = flow.page.locator('a[href*="run.app"]')
     await loc.wait_for(state="visible", timeout=180000)
     href = await loc.get_attribute("href")
@@ -481,12 +505,14 @@ async def process_task(task: Dict[str, Any]):
         page = await ctx.new_page()
         flow = FlowContext(page, chat_id, project, tid, msg_id)
 
-        # ⏳ إبطاء البداية لمحاكاة الإنسان (كما طلبت)
-        await flow.update_status("⏳ **جاري تحضير المتصفح (انتظار بسيط)...**")
-        await asyncio.sleep(5) # انتظار 5 ثواني قبل فتح الرابط
+        await flow.update_status("⏳ **جاري تحضير المتصفح...**")
+        await asyncio.sleep(5) 
         
         await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
-        await asyncio.sleep(3) # انتظار بعد تحميل الصفحة
+        await asyncio.sleep(3) 
+        
+        # التعامل مع شاشة تسجيل الدخول إن وجدت
+        await step0_handle_login(flow)
         
         await retry_step(flow, "welcome", step1_welcome_screen)
         await retry_step(flow, "tos", step2_tos_and_country)
@@ -526,6 +552,14 @@ async def worker():
             await process_task(task)
         except asyncio.CancelledError: break
         except Exception: await asyncio.sleep(5)
+
+# مستمع لكلمة المرور (يجب أن يكون قبل مستمع روابط SSO)
+@client.on(events.NewMessage(func=lambda e: e.is_private and e.chat_id in waiting_for_password))
+async def on_password_received(event):
+    if event.chat_id in waiting_for_password:
+        await waiting_for_password[event.chat_id].put(event.raw_text.strip())
+        await event.reply("✅ **تم استلام كلمة المرور. جاري المتابعة...**")
+        return
 
 @client.on(events.NewMessage(pattern=r"^/start$"))
 async def cmd_start(event):
