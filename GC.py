@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — ULTIMATE FIX
-========================================
-- ✅ زر إلغاء وإعادة محاولة في كل رسالة.
-- ✅ كشف التشتت (إذا ضاعت الصفحة أو ظهرت حماية جوجل يتوقف فوراً).
-- ✅ رسالة واحدة تتحدث مع الصور (Live Status).
-- ✅ إغلاق المتصفح بالكامل لتفريغ الذاكرة بعد كل عملية.
+Cloud Run Auto-Deploy Bot — ULTIMATE FIX (Original GC.py Stealth)
+================================================================
+- ✅ استخدام launch_persistent_context وتقنيات التخفي من الملف الأصلي.
+- ✅ فحص ذكي للصفحة (لن ينتقل لخطوة جديدة إلا إذا كان في المكان الصحيح).
+- ✅ كشف فوري لصفحة الخطأ (Sign in / Couldn't find account).
+- ✅ زر إلغاء وإعادة محاولة.
 """
 
 import asyncio
@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 import traceback
+import tempfile
+import shutil
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -99,6 +101,7 @@ DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZ
 class AccountError(Exception): pass
 class GoogleVerifyError(Exception): pass
 class TaskCancelledError(Exception): pass
+class PageMismatchError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
@@ -205,7 +208,7 @@ class Database:
             with self._tx() as c: return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
 # ═══════════════════════════════════════════════════════════════════════════
-# HEALTH SERVER & ADVANCED STEALTH BROWSER
+# HEALTH SERVER
 # ═══════════════════════════════════════════════════════════════════════════
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -217,66 +220,6 @@ def start_health_server():
         srv = HTTPServer(("0.0.0.0", Config.PORT), _HealthHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     except: pass
-
-STEALTH_JS = r"""
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-window.chrome = { runtime: {} };
-const originalQuery = window.navigator.permissions.query;
-window.navigator.permissions.query = (parameters) => (
-    parameters.name === 'notifications' ?
-        Promise.resolve({ state: Notification.permission }) :
-        originalQuery(parameters)
-);
-"""
-
-class BrowserManager:
-    _pw, _browser, _lock = None, None, None
-    @classmethod
-    def _get_lock(cls):
-        if cls._lock is None: cls._lock = asyncio.Lock()
-        return cls._lock
-        
-    @classmethod
-    async def _get(cls):
-        async with cls._get_lock():
-            if cls._browser is None or not cls._browser.is_connected():
-                if cls._browser:
-                    try: await cls._browser.close()
-                    except: pass
-                if cls._pw:
-                    try: await cls._pw.stop()
-                    except: pass
-                cls._pw = await async_playwright().start()
-                cls._browser = await cls._pw.chromium.launch(
-                    headless=Config.HEADLESS, 
-                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled", "--window-size=1920,1080"]
-                )
-            return cls._browser
-
-    @classmethod
-    async def new_context(cls):
-        browser = await cls._get()
-        ctx = await browser.new_context(
-            viewport={"width": 1920, "height": 1080}, 
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            locale="en-US", timezone_id="America/New_York", device_scale_factor=1, is_mobile=False, has_touch=False
-        )
-        await ctx.add_init_script(STEALTH_JS)
-        return ctx
-
-    @classmethod
-    async def full_restart(cls):
-        logger.info("🔄 إعادة تشغيل المتصفح (تفريغ الذاكرة)...")
-        if cls._browser:
-            try: await cls._browser.close()
-            except Exception: pass
-        if cls._pw:
-            try: await cls._pw.stop()
-            except Exception: pass
-        cls._browser, cls._pw = None, None
-        await asyncio.sleep(2)
 
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
@@ -292,16 +235,14 @@ class FlowContext:
         self.last_update = 0
 
     async def check_cancel(self):
-        """التحقق مما إذا قام المستخدم بالضغط على زر الإلغاء"""
         status = await db.get_task_status(self.task_id)
         if status == "cancelled":
             raise TaskCancelledError("تم إلغاء العملية بواسطة المستخدم.")
 
     async def update_status(self, text: str, take_screenshot: bool = True, buttons=None):
-        await self.check_cancel() # التحقق من الإلغاء قبل كل تحديث
+        await self.check_cancel()
         if not self.msg_id: return
         
-        # الأزرار الافتراضية (إلغاء)
         if buttons is None:
             buttons = [[Button.inline("❌ إلغاء العملية", data=f"cancel_{self.task_id}".encode())]]
 
@@ -324,26 +265,31 @@ class FlowContext:
             except: pass
         self.last_update = time.time()
 
-    async def check_url_integrity(self):
-        """التأكد من أن البوت لم يضل الطريق ويعود لصفحة التحقق"""
-        url = self.page.url
+    async def verify_page(self, expected_keywords: list, step_name: str):
+        """فحص ذكي: يتأكد أننا في الصفحة الصحيحة ولسنا عالقين في صفحة خطأ"""
+        url = self.page.url.lower()
+        content = (await self.page.content()).lower()
+
+        # 1. فحص إذا كنا في صفحة تسجيل دخول جوجل
         if "accounts.google.com" in url:
-            content = (await self.page.content()).lower()
+            if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
+                raise AccountError("الحساب غير موجود أو تم حذفه من Qwiklabs.")
             if "verify it's you" in content or "2-step verification" in content:
-                raise GoogleVerifyError("جوجل تطلب التحقق من الهوية (Verify it's you). البوت لا يستطيع تجاوزها.")
-            elif "couldn't find your google account" in content or "couldn't sign you in" in content:
-                raise AccountError("الحساب معطل أو محذوف من Qwiklabs.")
-            else:
-                # إذا كان مجرد تحويل لصفحة الدخول، ننتظر قليلاً
-                pass
+                raise GoogleVerifyError("جوجل تطلب التحقق من الهوية (Verify it's you).")
+            raise AccountError("توقف البوت عند واجهة Google Sign in. الرابط منتهي أو الحساب به مشكلة.")
+
+        # 2. فحص إذا كنا في الصفحة المتوقعة
+        if not any(k in url or k in content for k in expected_keywords):
+            raise PageMismatchError(f"البوت ليس في صفحة ({step_name}) المتوقعة. قد يكون الرابط انتهت صلاحيته.")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SSO STEPS
+# SSO STEPS (Strict Checking)
 # ═══════════════════════════════════════════════════════════════════════════
 async def step1_welcome_screen(flow: FlowContext):
     await flow.update_status("⏳ **[1/9] جاري فتح الرابط والتحقق...**")
     await flow.page.wait_for_timeout(3000)
-    await flow.check_url_integrity()
+    # نتأكد أننا في صفحة Qwiklabs أو Cloud
+    await flow.verify_page(["cloudskillsboost", "console.cloud.google.com"], "الترحيب")
     
     await flow.update_status("👋 **[2/9] جاري تجاوز شاشة الترحيب...**")
     await flow.page.wait_for_timeout(10000)
@@ -356,6 +302,8 @@ async def step1_welcome_screen(flow: FlowContext):
 async def step2_tos_and_country(flow: FlowContext):
     await flow.update_status("📜 **[3/9] جاري قبول الشروط والأحكام...**")
     await flow.page.wait_for_timeout(15000)
+    
+    # نتأكد أننا في صفحة الشروط
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
         await agree.wait_for(state="visible", timeout=10000)
@@ -366,7 +314,8 @@ async def step2_tos_and_country(flow: FlowContext):
         await agree.click()
         await flow.page.wait_for_load_state("networkidle", timeout=60000)
         await flow.page.wait_for_timeout(6000)
-    except Exception: pass
+    except Exception: 
+        pass
 
 async def step3_enable_api(flow: FlowContext):
     await flow.update_status(f"🔌 **[4/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
@@ -374,8 +323,8 @@ async def step3_enable_api(flow: FlowContext):
     await flow.page.goto(url, wait_until="networkidle", timeout=90000)
     await flow.page.wait_for_timeout(15000)
     
-    # فحص التشتت بعد الانتقال
-    await flow.check_url_integrity()
+    # نتأكد أننا في صفحة API
+    await flow.verify_page(["run.googleapis.com", "cloud console"], "تفعيل API")
 
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
     manage = flow.page.get_by_role("button", name=re.compile("Manage", re.I))
@@ -397,8 +346,7 @@ async def step4_create_cloud_run(flow: FlowContext):
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
     await flow.page.wait_for_timeout(15000)
 
-    # فحص التشتت
-    await flow.check_url_integrity()
+    await flow.verify_page(["cloud run", "container image url"], "إنشاء الخدمة")
 
     try:
         label = flow.page.get_by_text("Container Image URL").first
@@ -432,7 +380,8 @@ async def retry_step(flow: FlowContext, name: str, fn):
     last = None
     for i in range(Config.MAX_RETRIES):
         try: return await fn(flow)
-        except (AccountError, GoogleVerifyError, TaskCancelledError) as e: raise e
+        except (AccountError, GoogleVerifyError, TaskCancelledError, PageMismatchError) as e: 
+            raise e # لا نعيد المحاولة في هذه الأخطاء، نوقف العملية فوراً
         except Exception as e:
             last = e
             if i < Config.MAX_RETRIES - 1:
@@ -459,7 +408,7 @@ async def send_outputs(chat_id: int, domain: str):
 async def process_task(task: Dict[str, Any]):
     tid, chat_id, msg_id = task["id"], task["chat_id"], task["message_id"]
     project = extract_project_id(task["sso_url"])
-    ctx, flow = None, None
+    temp_dir, context, flow = None, None, None
 
     if not project:
         await client.edit_message(chat_id, msg_id, "❌ الرابط لا يحتوي على Project ID.")
@@ -469,32 +418,52 @@ async def process_task(task: Dict[str, Any]):
     await db.update_task(tid, project_id=project)
 
     try:
-        ctx = await BrowserManager.new_context()
-        page = await ctx.new_page()
-        flow = FlowContext(page, chat_id, project, tid, msg_id)
+        # ═══ استخدام تقنية ملفك الأصلي (launch_persistent_context) ═══
+        temp_dir = tempfile.mkdtemp()
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=temp_dir,
+                channel='chrome', # استخدام متصفح جوجل كروم الحقيقي
+                headless=Config.HEADLESS,
+                args=[
+                    '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+                    '--disable-blink-features=AutomationControlled', '--disable-infobars',
+                    '--window-size=1920,1080'
+                ],
+                viewport={'width': 1920, 'height': 1080},
+                locale='en-US'
+            )
+            
+            page = context.pages[0] if context.pages else await context.new_page()
+            flow = FlowContext(page, chat_id, project, tid, msg_id)
 
-        await flow.update_status("⏳ **جاري تحضير المتصفح...**")
-        await asyncio.sleep(5) 
-        
-        await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
-        await asyncio.sleep(3) 
-        
-        await retry_step(flow, "welcome", step1_welcome_screen)
-        await retry_step(flow, "tos", step2_tos_and_country)
-        await retry_step(flow, "enable_api", step3_enable_api)
-        await retry_step(flow, "create_run", step4_create_cloud_run)
-        deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
+            await flow.update_status("⏳ **جاري تحضير المتصفح...**")
+            await asyncio.sleep(5) 
+            
+            await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
+            await asyncio.sleep(3) 
+            
+            await retry_step(flow, "welcome", step1_welcome_screen)
+            await retry_step(flow, "tos", step2_tos_and_country)
+            await retry_step(flow, "enable_api", step3_enable_api)
+            await retry_step(flow, "create_run", step4_create_cloud_run)
+            deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
 
-        domain = extract_domain_from_service_url(deploy_url)
-        
-        await flow.update_status(f"✅ **[9/9] تم النشر بنجاح!**\n\n🌐 `{domain}`\n\n⏳ جاري إرسال الملفات...", buttons=[])
-        await send_outputs(chat_id, domain)
-        await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
+            domain = extract_domain_from_service_url(deploy_url)
+            
+            await flow.update_status(f"✅ **[9/9] تم النشر بنجاح!**\n\n🌐 `{domain}`\n\n⏳ جاري إرسال الملفات...", buttons=[])
+            await send_outputs(chat_id, domain)
+            await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
     
     except TaskCancelledError:
-        logger.info(f"Task #{tid} was cancelled by user.")
-        if flow: await flow.update_status("🛑 **تم إلغاء العملية بناءً على طلبك.**", take_screenshot=False, buttons=[])
+        logger.info(f"Task #{tid} was cancelled.")
+        if flow: await flow.update_status("🛑 **تم إلغاء العملية.**", take_screenshot=False, buttons=[])
     
+    except PageMismatchError as pme:
+        logger.warning(f"Task #{tid} page mismatch: {pme}")
+        if flow: await flow.update_status(f"🚫 **الرابط انتهت صلاحيته أو غير صالح:**\n\n{str(pme)}", buttons=[])
+        await db.update_task(tid, status="failed", error="page_mismatch", finished_at=datetime.utcnow().isoformat())
+
     except GoogleVerifyError as gve:
         logger.warning(f"Task #{tid} hit Google Verify wall.")
         btn = [[Button.inline("🔁 إعادة المحاولة (مسح الجلسة)", data=f"retry_{tid}".encode())]]
@@ -510,10 +479,12 @@ async def process_task(task: Dict[str, Any]):
         if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`", buttons=[])
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
-        if ctx:
-            try: await ctx.close()
+        if context:
+            try: await context.close()
             except: pass
-        await BrowserManager.full_restart()
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            logger.info(f"🗑️ تم حذف مجلد الجلسة المؤقت لتفريغ الذاكرة.")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # WORKER & HANDLERS
@@ -538,7 +509,7 @@ async def on_cancel_button(event):
 async def on_retry_button(event):
     tid = int(event.pattern_match.group(1))
     await event.edit("🔄 **جاري مسح الجلسة وتدمير المتصفح...**")
-    await BrowserManager.full_restart()
+    # المتصفح سيدمر تلقائياً في الـ finally
     await db.update_task(tid, status="pending", error=None, started_at=None)
     await event.edit("✅ **تم مسح الجلسة. جاري إعادة المحاولة من جديد...**")
 
@@ -592,7 +563,6 @@ async def main():
     finally:
         for w in workers: w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        await BrowserManager.full_restart()
         try: await client.disconnect()
         except: pass
 
