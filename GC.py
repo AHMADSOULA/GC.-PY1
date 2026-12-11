@@ -4,9 +4,9 @@
 Cloud Run Auto-Deploy Bot — FIXED & HARDENED
 ============================================
 - انتظار ذكي لصفحة الترحيب (I understand / أفهم ذلك) مع التمرير للأسفل.
-- التعامل التلقائي مع نافذة شروط الخدمة المنبثقة داخل Google Cloud Console.
+- فحص سريع لنافذة الشروط المنبثقة: يفعلها إن ظهرت، ويتخطاها فوراً إن لم تظهر.
 - استخراج Project Number و Project ID من لوحة التحكم وإرسالهما إلى تليجرام.
-- تفعيل Cloud Run API ونشر الحاوية واستخراج الروابط والملفات.
+- تخطي Cloud Run API فوراً إذا كان مفعلاً مسبقاً، أو تفعيله ثم المتابعة.
 """
 
 import asyncio
@@ -34,7 +34,6 @@ from urllib.parse import urlparse
 from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
-    expect,
 )
 from telethon import Button, TelegramClient, events
 from telethon.tl.types import DocumentAttributeFilename
@@ -420,7 +419,6 @@ async def step1_welcome_screen(flow: FlowContext):
     except PlaywrightTimeoutError:
         pass
 
-    # انتظار التحويل التلقائي من skills.google إلى صفحة حساب جوجل أو الكونسول
     for _ in range(15):
         await flow.check_cancel()
         cur_url = flow.page.url.lower()
@@ -428,33 +426,40 @@ async def step1_welcome_screen(flow: FlowContext):
             break
         await asyncio.sleep(1)
 
-    await flow.page.wait_for_timeout(2000)
+    await flow.page.wait_for_timeout(1500)
     await flow.verify_page(
-        ["cloudskillsboost", "skills.google", "qwiklabs", "console.cloud.google.com", "welcome to your new account", "مرحباً بك في حسابك الجديد"],
+        [
+            "cloudskillsboost",
+            "skills.google",
+            "qwiklabs",
+            "console.cloud.google.com",
+            "welcome to your new account",
+            "مرحباً بك في حسابك الجديد",
+        ],
         "الترحيب",
     )
 
     await flow.update_status("👋 **[2/9] جاري تجاوز شاشة الترحيب (I understand)...**")
     try:
-        # التمرير للأسفل لإظهار زر الموافقة على الحساب الجديد
         await flow.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.8)
 
-        btn = flow.page.locator(
-            'input[type="submit"], button, [role="button"]'
-        ).filter(
-            has_text=re.compile(r"i understand|أفهم ذلك|continue|متابعة|next|التالي|agree", re.I)
-        ).first
-
-        # البحث أيضاً عن زر input بقيمة I understand
         input_btn = flow.page.locator('input[value*="understand" i], input[value*="أفهم" i]').first
-
-        if await input_btn.is_visible(timeout=8000):
+        if await input_btn.is_visible(timeout=5000):
             await input_btn.scroll_into_view_if_needed()
             await input_btn.click()
             return
 
-        if await btn.is_visible(timeout=8000):
+        btn = (
+            flow.page.locator('input[type="submit"], button, [role="button"]')
+            .filter(
+                has_text=re.compile(
+                    r"i understand|أفهم ذلك|continue|متابعة|next|التالي|agree", re.I
+                )
+            )
+            .first
+        )
+        if await btn.is_visible(timeout=5000):
             await btn.scroll_into_view_if_needed()
             await btn.click()
             return
@@ -465,26 +470,28 @@ async def step1_welcome_screen(flow: FlowContext):
 
 
 async def step2_tos_and_extract_info(flow: FlowContext):
-    await flow.update_status("📜 **[3/9] جاري انتظار لوحة تحكم Cloud وقبول الشروط...**")
+    await flow.update_status("📜 **[3/9] جاري الدخول إلى Google Cloud وفحص النافذة المنبثقة...**")
 
-    # انتظار الوصول إلى console.cloud.google.com
+    # انتظار الوصول إلى console.cloud.google.com بمرونة
+    for _ in range(30):
+        await flow.check_cancel()
+        if "console.cloud.google.com" in flow.page.url.lower():
+            break
+        await asyncio.sleep(1)
+
     try:
-        await flow.page.wait_for_url(re.compile(r"console\.cloud\.google\.com"), timeout=60000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
     except PlaywrightTimeoutError:
         pass
 
-    try:
-        await flow.page.wait_for_load_state("networkidle", timeout=35000)
-    except PlaywrightTimeoutError:
-        await flow.page.wait_for_timeout(5000)
+    await flow.page.wait_for_timeout(1500)
 
-    # 1. التعامل مع نافذة الشروط المنبثقة (تحديد المربعين ثم الضغط على Agree and continue)
+    # 1. فحص سريع للنافذة المنبثقة (مهلة قصيرة: 8 ثوانٍ)؛ إن لم تظهر يتم تخطيها فوراً
+    agree = flow.page.get_by_role(
+        "button", name=re.compile(r"agree and continue|agree", re.I)
+    ).first
     try:
-        agree = flow.page.get_by_role(
-            "button", name=re.compile(r"agree and continue|agree", re.I)
-        ).first
-        await agree.wait_for(state="visible", timeout=20000)
-
+        await agree.wait_for(state="visible", timeout=8000)
         boxes = flow.page.get_by_role("checkbox")
         count = await boxes.count()
         for i in range(count):
@@ -494,25 +501,19 @@ async def step2_tos_and_extract_info(flow: FlowContext):
                     await cb.check(force=True)
                 except Exception:
                     await cb.click(force=True)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.3)
 
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.5)
         await agree.click(force=True)
-        logger.info("✅ تم تحديد مربعي الموافقة والضغط على Agree and continue.")
-
-        try:
-            await flow.page.wait_for_load_state("networkidle", timeout=30000)
-        except PlaywrightTimeoutError:
-            await flow.page.wait_for_timeout(3000)
+        logger.info("✅ ظهرت نافذة الشروط وتم قبولها.")
+        await flow.page.wait_for_timeout(1500)
     except PlaywrightTimeoutError:
-        logger.info("لم تظهر نافذة الشروط المنبثقة أو تم تجاوزها مسبقاً.")
+        logger.info("⏭️ لم تظهر نافذة الشروط المنبثقة، تم التخطي فوراً.")
     except Exception as e:
-        logger.warning(f"تنبيه أثناء قبول الشروط: {e}")
+        logger.warning(f"⏭️ تخطي نافذة الشروط بعد تنبيه: {e}")
 
-    # 2. استخراج Project Number و Project ID من لوحة التحكم وإرسالهما إلى تليجرام
-    await flow.update_status("📊 **[3.5/9] جاري استخراج بيانات المشروع وإرسالها...**")
+    # 2. استخراج Project Number و Project ID وإرسالهما إلى تليجرام
     try:
-        await flow.page.wait_for_timeout(3000)
         body_text = await flow.page.inner_text("body")
         num_match = re.search(r"Project number\s*[:\n\r\s]*(\d{6,})", body_text, re.I)
         proj_number = num_match.group(1).strip() if num_match else "غير متوفر"
@@ -529,36 +530,46 @@ async def step2_tos_and_extract_info(flow: FlowContext):
 
 
 async def step3_enable_api(flow: FlowContext):
-    await flow.update_status(f"🔌 **[4/9] جاري تفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🔌 **[4/9] جاري فحص وتفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=90000)
-    try:
-        await flow.page.wait_for_load_state("networkidle", timeout=45000)
-    except PlaywrightTimeoutError:
-        await flow.page.wait_for_timeout(5000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await flow.page.wait_for_timeout(2500)
 
     await flow.verify_page(["run.googleapis.com", "cloud console", "cloud run"], "تفعيل API")
 
-    enable = flow.page.get_by_role("button", name=re.compile(r"\benable\b", re.I)).first
-    manage = flow.page.get_by_role("button", name=re.compile(r"\bmanage\b", re.I)).first
-    disable_txt = flow.page.get_by_text(re.compile(r"disable api", re.I)).first
+    enable_btn = flow.page.get_by_role("button", name=re.compile(r"^\s*enable\s*$", re.I)).first
+    manage_btn = flow.page.get_by_role("button", name=re.compile(r"^\s*manage\s*$", re.I)).first
+    already_enabled_txt = flow.page.get_by_text(
+        re.compile(r"api enabled|disable api", re.I)
+    ).first
 
-    try:
-        await expect(enable.or_(manage)).to_be_visible(timeout=35000)
-        if await enable.is_visible():
-            await enable.click()
-            await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
-        elif await manage.is_visible():
-            await flow.update_status("⏩ **[4/9] الـ API مفعل مسبقاً، جاري التخطي...**")
-    except Exception as e:
-        raise Exception(f"فشل تفعيل API: {e}")
+    # التحقق السريع أولاً هل الـ API مفعّل مسبقاً لتخطيه فوراً
+    for _ in range(10):
+        await flow.check_cancel()
+        if await manage_btn.is_visible() or await already_enabled_txt.is_visible():
+            await flow.update_status("⏩ **[4/9] Cloud Run API مفعّل مسبقاً، تم التخطي فوراً...**")
+            return
+        if await enable_btn.is_visible():
+            break
+        await asyncio.sleep(1)
+
+    if await enable_btn.is_visible():
+        await enable_btn.click()
+        # انتظار قصير لمعرفة هل بدأ التفعيل أو تم بالفعل، دون تعليق طويل
+        for _ in range(25):
+            await flow.check_cancel()
+            if await manage_btn.is_visible() or await already_enabled_txt.is_visible():
+                break
+            await asyncio.sleep(1)
+    else:
+        await flow.update_status("⏩ **[4/9] تم تخطي خطوة تفعيل الـ API والمتابعة...**")
 
 
 async def step4_create_cloud_run(flow: FlowContext):
     await flow.update_status(f"🚀 **[5/9] جاري إنشاء خدمة Cloud Run...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
-    await flow.page.wait_for_timeout(4000)
+    await flow.page.wait_for_timeout(3000)
 
     await flow.verify_page(["cloud run", "container image", "service name"], "إنشاء الخدمة")
 
@@ -578,7 +589,7 @@ async def step4_create_cloud_run(flow: FlowContext):
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
-    await flow.page.wait_for_timeout(2000)
+    await flow.page.wait_for_timeout(1500)
     try:
         allow_auth = flow.page.get_by_role(
             "radio", name=re.compile(r"allow unauthenticated|allow public access", re.I)
@@ -695,10 +706,10 @@ async def process_task(task: Dict[str, Any]):
             flow = FlowContext(page, chat_id, project, tid, msg_id)
 
             await flow.update_status("⏳ **جاري تحضير المتصفح...**")
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
             await page.goto(task["sso_url"], wait_until="domcontentloaded", timeout=90000)
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
             await retry_step(flow, "welcome", step1_welcome_screen)
             await retry_step(flow, "tos_and_info", step2_tos_and_extract_info)
