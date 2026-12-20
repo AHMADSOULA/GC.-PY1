@@ -1,5 +1,236 @@
-​⚡ 𝘋𝘢𝘳𝘬 𝘕𝘦𝘵 𝘋𝘦𝘷𝘦𝘭𝘰𝘱𝘦𝘳 ⚡:
-def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Cloud Run Auto-Deploy Bot — ULTIMATE FIX (Original GC.py Stealth)
+================================================================
+- ✅ إصلاح خطأ عدم وجود متصفح Chrome (استخدام Chromium الافتراضي).
+- ✅ استخدام launch_persistent_context وتقنيات التخفي من الملف الأصلي.
+- ✅ فحص ذكي للصفحة (لن ينتقل لخطوة جديدة إلا إذا كان في المكان الصحيح).
+- ✅ كشف فوري لصفحة الخطأ (Sign in / Couldn't find account).
+- ✅ زر إلغاء وإعادة محاولة.
+"""
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import re
+import signal
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+import tempfile
+import shutil
+from contextlib import contextmanager
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Optional, Dict, Any, List
+from urllib.parse import urlparse
+
+from telethon import TelegramClient, events, Button
+from telethon.tl.types import DocumentAttributeFilename
+from playwright.async_api import (
+    async_playwright,
+    TimeoutError as PlaywrightTimeoutError,
+    expect,
+)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CONFIG & LOGGER
+# ═══════════════════════════════════════════════════════════════════════════
+def _env(key, default=None, required=False):
+    v = os.getenv(key, default)
+    if required and not v:
+        raise RuntimeError(f"[CONFIG] متغير بيئة مفقود: {key}")
+    return v
+
+class Config:
+    API_ID    = int(_env("API_ID", "0") or 0)
+    API_HASH  = _env("API_HASH", required=True)
+    BOT_TOKEN = _env("BOT_TOKEN", required=True)
+    ADMIN_IDS: List[int] = [int(x) for x in (_env("ADMIN_IDS", "") or "").split(",") if x.strip().isdigit()]
+
+    PORT           = int(_env("PORT", "8080"))
+    DATA_DIR       = Path(_env("DATA_DIR", "data")).absolute()
+    DB_PATH        = str(DATA_DIR / "bot.db")
+    SESSION_NAME   = str(DATA_DIR / "session" / "bot")
+    SCREENSHOT_DIR = str(Path(_env("SCREENSHOT_DIR", "screenshots")).absolute())
+    LOG_DIR        = str(Path("logs").absolute())
+
+    HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
+    MAX_RETRIES  = 1
+    WORKER_COUNT = 1 
+    CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
+
+    @classmethod
+    def ensure_dirs(cls):
+        for p in [cls.DATA_DIR, Path(cls.SESSION_NAME).parent, Path(cls.SCREENSHOT_DIR), Path(cls.LOG_DIR)]:
+            p.mkdir(parents=True, exist_ok=True)
+
+def setup_logger() -> logging.Logger:
+    log = logging.getLogger("cloudrun-pro")
+    if log.handlers: return log
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+    try:
+        Config.ensure_dirs()
+        fh = logging.FileHandler(os.path.join(Config.LOG_DIR, "bot.log"), encoding="utf-8")
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+    except Exception: pass
+    return log
+
+logger = setup_logger()
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TEMPLATES & UTILS
+# ═══════════════════════════════════════════════════════════════════════════
+VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
+VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
+VLESS_TEMPLATE = f"vless://{VLESS_UUID}@google.com:443?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none&host={{domain}}&type=ws&sni={{domain}}#%40AHMAD3214"
+JSON_TEMPLATE = r'''{"dns":{"fallbackStrategy":"disabledIfAnyMatch","hosts":{},"servers":[{"address":"tcp://8.8.8.8","fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],"queryStrategy":"UseIPv4"}]},"inbounds":[{"listen":"0.0.0.0","port":"1080","protocol":"dokodemo-door","settings":{"network":"tcp,udp","followRedirect":true},"tag":"tun-inbound"},{"listen":"127.0.0.1","port":"10808","protocol":"socks","settings":{"auth":"noauth","udp":true},"tag":"socks-inbound"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","proxySettings":{"tag":"AhMed","transportLayer":true},"settings":{"vnext":[{"address":"yt3.ggpht.com","port":443,"users":[{"encryption":"none","flow":"","id":"''' + VLESS_UUID + r'''","level":8}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"allowInsecure":true,"serverName":"yt3.ggpht.com"},"wsSettings":{"headers":{"Host":"__DOMAIN__"},"path":"''' + VLESS_WS_PATH + r'''"}},"tag":"VLESS"},{"domainStrategy":"AsIs","protocol":"http","settings":{"servers":[{"address":"57.144.120.4","port":8080}],"headers":{"Host":"yt3.ggpht.com:443","Proxy-Connection":"keep-alive","User-Agent":"FBAV/0.0","X-iorg-bsid":"@AM2_D3"}},"tag":"@AM2_D3"},{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],"policy":{"levels":{"8":{"connIdle":300,"downlinkOnly":1,"handshake":4,"uplinkOnly":1}}},"routing":{"domainStrategy":"AsIs","rules":[{"outboundTag":"direct","protocol":["dns"],"type":"field"},{"inboundTag":["tun-inbound","socks-inbound"],"outboundTag":"VLESS","type":"field"}]}}'''
+DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZiiDYp9iz2YrYpyDZiCDYp9ir2YrYsSAiLCJ2bGVzc1R1bm5lbENvbmZpZyI6eyJ2MnJheUNvbmZpZyI6eyJob3N0IjoiYWx0MTMueXQzLmdncGh0LmNvbSIsInBvcnQiOjQ0MywidXVpZCI6ImFhYWExMTExLWJiYmItNGNjYy04ZGRkLWVlZWVmZmZmMDAwMCIsInNlcnZlck5hbWVJbmRpY2F0aW9uIjoiYWx0MTMueXQzLmdncGh0LmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTQxNDAwODYxMjEyMy5ldXJvcGUtd2VzdDEucnVuLmFwcCJ9LCJpbmplY3RDb25maWciOnsiZW5hYmxlZCI6dHJ1ZSwibW9kZSI6IlBST1hZIiwicHJveHlIb3N0IjoiMTU3LjI0MC45LjM5IiwicGF5bG9hZCI6IkNPTk5FQ1QgW2hvc3RdOltwb3J0XSBIVFRQLzEuMVtjcmxmXXgtY29ubmVjdGVkLXRvOiAzNC4xNDMuNzIuMltjcmxmXXByb3h5LWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl1jb25uZWN0aW9uOiBrZWVwLWFsaXZlW2NybGZddXNlci1hZ2VudDogRkJBVi8wLjAgW2NybGZdeC1pb3JnLWJzaWQ6IEBBTTJfRDNbY3JsZl1bY3JsZl0ifX19"
+
+class AccountError(Exception): pass
+class GoogleVerifyError(Exception): pass
+class TaskCancelledError(Exception): pass
+class PageMismatchError(Exception): pass
+
+def extract_project_id(url: str) -> Optional[str]:
+    m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
+    return m.group(1) if m else None
+
+def extract_domain_from_service_url(s: str) -> str:
+    s = (s or "").strip()
+    if s.startswith(("http://", "https://")): return urlparse(s).netloc.strip()
+    return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
+
+def sanitize_filename(s: str) -> str:
+    return re.sub(r"[^a-z0-9.\-]+", "_", s.lower()).strip("_") or "config"
+
+def _b64_pad(s: str) -> str: return s + "=" * ((4 - len(s) % 4) % 4) if s else s
+
+def darktunnel_decode(uri: str) -> dict:
+    b64 = _b64_pad(uri.split("darktunnel://", 1)[1].strip())
+    return json.loads(base64.b64decode(b64.encode("utf-8")).decode("utf-8"))
+
+def darktunnel_encode(data: dict) -> str:
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
+
+def build_darktunnel_uri_with_host(new_host: str) -> str:
+    data = darktunnel_decode(DARKTUNNEL_BASE_URI)
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if "wsHeaderHost" in cur: cur["wsHeaderHost"] = new_host
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list): stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    return darktunnel_encode(data)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# DATABASE
+# ═══════════════════════════════════════════════════════════════════════════
+class Database:
+    def __init__(self, path: str):
+        self.path, self._lock = path, asyncio.Lock()
+        self._init()
+
+    def _conn(self):
+        c = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        c.row_factory, _ = sqlite3.Row, c.execute("PRAGMA journal_mode=WAL")
+        return c
+
+    @contextmanager
+    def _tx(self):
+        conn = self._conn()
+        try: yield conn; conn.commit()
+        except: conn.rollback(); raise
+        finally: conn.close()
+
+    def _init(self):
+        with self._tx() as c:
+            c.executescript("""
+                CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, joined_at TEXT, is_blocked INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, chat_id INTEGER, message_id INTEGER, sso_url TEXT, status TEXT DEFAULT 'pending', project_id TEXT, deploy_url TEXT, error TEXT, created_at TEXT, started_at TEXT, finished_at TEXT);
+            """)
+            try: c.execute("ALTER TABLE tasks ADD COLUMN message_id INTEGER")
+            except: pass
+
+    async def add_user(self, uid, uname, fname):
+        async with self._lock:
+            with self._tx() as c: c.execute("INSERT INTO users (user_id,username,first_name,joined_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username", (uid, uname, fname, datetime.utcnow().isoformat()))
+
+    async def is_blocked(self, uid):
+        async with self._lock:
+            with self._tx() as c: return bool(c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()[0])
+
+    async def create_task(self, uid, chat_id, msg_id, url):
+        async with self._lock:
+            with self._tx() as c:
+                cur = c.execute("INSERT INTO tasks (user_id,chat_id,message_id,sso_url,status,created_at) VALUES (?,?,?,?, 'pending', ?)", (uid, chat_id, msg_id, url, datetime.utcnow().isoformat()))
+                return cur.lastrowid
+
+    async def has_active_task(self, uid):
+        async with self._lock:
+            with self._tx() as c: return c.execute("SELECT 1 FROM tasks WHERE user_id=? AND status IN ('pending','processing') LIMIT 1", (uid,)).fetchone() is not None
+
+    async def next_pending_task(self):
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT * FROM tasks WHERE status='pending' ORDER BY id ASC LIMIT 1").fetchone()
+                if not r: return None
+                c.execute("UPDATE tasks SET status='processing', started_at=? WHERE id=?", (datetime.utcnow().isoformat(), r["id"]))
+                return dict(r)
+
+    async def update_task(self, tid, **fields):
+        if not fields: return
+        sets, vals = ", ".join(f"{k}=?" for k in fields), list(fields.values()) + [tid]
+        async with self._lock:
+            with self._tx() as c: c.execute(f"UPDATE tasks SET {sets} WHERE id=?", vals)
+            
+    async def get_task_status(self, tid) -> str:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+                return r["status"] if r else "unknown"
+
+    async def recover_stuck_tasks(self):
+        async with self._lock:
+            with self._tx() as c: return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
+
+# ═══════════════════════════════════════════════════════════════════════════
+# HEALTH SERVER
+# ═══════════════════════════════════════════════════════════════════════════
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+    def log_message(self, *a): pass
+
+def start_health_server():
+    try:
+        srv = HTTPServer(("0.0.0.0", Config.PORT), _HealthHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    except: pass
+
+Config.ensure_dirs()
+client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
+db: Optional[Database] = None
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLOW CONTEXT
+# ═══════════════════════════════════════════════════════════════════════════
+class FlowContext:
+    def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
         self.page, self.chat_id, self.project_id = page, chat_id, project_id
         self.task_id, self.msg_id, self.authuser = task_id, msg_id, "0"
         self.last_update = 0
@@ -83,9 +314,7 @@ async def step2_tos_and_country(flow: FlowContext):
         if await boxes.count() > 1: await boxes.nth(1).click()
         await agree.click()
         await flow.page.wait_for_load_state("networkidle", timeout=60000)
-        await flow.page.
-
-wait_for_timeout(6000)
+        await flow.page.wait_for_timeout(6000)
     except Exception: 
         pass
 
@@ -170,8 +399,7 @@ async def send_outputs(chat_id: int, domain: str):
         bio = io.BytesIO(JSON_TEMPLATE.replace("__DOMAIN__", domain).encode("utf-8"))
         bio.name = f"v2ray-{sanitize_filename(domain)}.json"
         await client.send_file(chat_id, bio, force_document=True, attributes=[DocumentAttributeFilename(bio.name)], caption="📄 JSON")
-
-except: pass
+    except: pass
     try:
         bio = io.BytesIO(build_darktunnel_uri_with_host(domain).encode("utf-8"))
         bio.name = f"زين و اسيا مجاني - {sanitize_filename(domain)}.dark"
@@ -249,9 +477,7 @@ async def process_task(task: Dict[str, Any]):
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
-        if flow: await flow.
-
-update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`", buttons=[])
+        if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`", buttons=[])
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
         if context:
@@ -340,7 +566,7 @@ async def main():
         try: await client.disconnect()
         except: pass
 
-if name == "__main__":
+if __name__ == "__main__":
     try: asyncio.run(main())
     except KeyboardInterrupt: pass
     except Exception: traceback.print_exc()
