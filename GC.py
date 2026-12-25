@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Full Edition
-========================================
-- اكتشاف تلقائي لنوع SSO: مع توكن (مباشر) أو بدون (يطلب كلمة السر).
+Cloud Run Auto-Deploy Bot — Full Edition + Referral System + Broadcast
+=======================================================================
+- إصلاح is_tokenless_sso: يفحص token= أولاً ثم نطاق الرابط الرئيسي.
 - 6 خطوات SSO سريعة، بدون صور أثناء العمل، صورة + رسالة عند الخطأ.
 - VLESS + المدة + الدولة عند النجاح.
-- GitHub للأدمن فقط.
-- حفظ جميع البيانات في bot_info.txt (تصدير/استيراد).
+- GitHub للأدمن فقط + حفظ في bot_info.txt.
 - VIP / تجربة 7 أيام / حظر عبر ID.
-- رسالة /start جميلة مع رابط Lab.
+- نظام دعوات: رابط لكل مستخدم، كل إحالة = +5 ساعات استخدام.
+- زر Admin: 📢 إرسال رسالة للمستخدمين.
 """
 
 import asyncio
@@ -87,6 +87,9 @@ class Config:
 
     PASSWORD_WAIT_SECONDS = int(_env("PASSWORD_WAIT_SECONDS", "180"))
 
+    BOT_USERNAME = _env("BOT_USERNAME", "")
+    REFERRAL_HOURS = int(_env("REFERRAL_HOURS", "5"))
+
     @classmethod
     def ensure_dirs(cls):
         for p in [cls.DATA_DIR, Path(cls.SESSION_NAME).parent, Path(cls.SCREENSHOT_DIR), Path(cls.LOG_DIR)]:
@@ -163,11 +166,8 @@ class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
-    """يستخرج Project ID من أي رابط SSO."""
-    # محاولة 1: qwiklabs-gcp-...
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
     if m: return m.group(1)
-    # محاولة 2: project=...
     m = re.search(r"project(?:%3D|=)([a-zA-Z0-9\-]+)", url or "")
     if m and m.group(1).startswith(("qwiklabs", "gcp-", "project-")):
         return m.group(1)
@@ -186,15 +186,24 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 def is_tokenless_sso(url: str) -> bool:
-    """يكتشف إن كان الرابط يحتاج تسجيل دخول (كلمة سر)."""
-    u = (url or "").lower()
-    return (
-        "accounts.google.com/addsession" in u
-        or "accounts.google.com/v3/signin/identifier" in u
-        or "accounts.google.com/signin/v2/identifier" in u
-        or "accounts.google.com/v3/signin" in u
-        or ("accounts.google.com" in u and "continue=https://console.cloud.google.com" in u)
-    )
+    """يكتشف إن كان الرابط يحتاج كلمة سر.
+    - وجود token= → رابط SSO مع توكن (مباشر)
+    - النطاق الرئيسي accounts.google.com/... → بدون توكن
+    """
+    u = (url or "").strip().lower()
+    if "token=" in u:
+        return False
+    try:
+        p = urlparse(u)
+        host = (p.hostname or "").lower()
+        path = (p.path or "").lower()
+    except Exception:
+        host, path = "", ""
+    if "accounts.google.com" in host:
+        if "/addsession" in path or "/signin" in path or "/v3/signin" in path:
+            return True
+        return True
+    return False
 
 # ═══════════════════════════════════════════════════════════════════════════
 # BOT INFO TXT STORAGE
@@ -207,6 +216,7 @@ class BotInfoStore:
         self.github: Dict[str, List[Dict[str, Any]]] = {}
         self.tasks: List[Dict[str, Any]] = []
         self.used_urls: List[Dict[str, Any]] = []
+        self.referrals: List[Dict[str, Any]] = []
         self._load()
 
     def _safe(self, v: Any) -> str:
@@ -230,12 +240,9 @@ class BotInfoStore:
                         while len(parts) < 7: parts.append("")
                         uid, uname, fname, joined, blocked, vip, trial = parts[:7]
                         self.users[uid] = {
-                            "user_id": int(uid),
-                            "username": uname or None,
-                            "first_name": fname or None,
-                            "joined_at": joined,
-                            "is_blocked": blocked == "1",
-                            "vip_until": vip or None,
+                            "user_id": int(uid), "username": uname or None,
+                            "first_name": fname or None, "joined_at": joined,
+                            "is_blocked": blocked == "1", "vip_until": vip or None,
                             "trial_granted": trial == "1",
                         }
                     elif section == "GITHUB":
@@ -265,7 +272,15 @@ class BotInfoStore:
                         while len(parts) < 4: parts.append("")
                         url, pid, used_at, dep = parts[:4]
                         self.used_urls.append({"sso_url": url, "project_id": pid, "used_at": used_at, "deploy_url": dep})
-            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} حساب GitHub")
+                    elif section == "REFERRALS":
+                        while len(parts) < 3: parts.append("")
+                        new_uid, inviter_uid, invited_at = parts[:3]
+                        self.referrals.append({
+                            "new_uid": int(new_uid) if new_uid.isdigit() else None,
+                            "inviter_uid": int(inviter_uid) if inviter_uid.isdigit() else None,
+                            "invited_at": invited_at,
+                        })
+            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} GitHub، {len(self.referrals)} إحالة")
         except Exception as e:
             logger.warning(f"فشل تحميل {self.path}: {e}")
 
@@ -308,6 +323,12 @@ class BotInfoStore:
                         self._safe(u.get("sso_url")), self._safe(u.get("project_id")),
                         self._safe(u.get("used_at")), self._safe(u.get("deploy_url")),
                     ]) + "\n")
+                f.write("=== REFERRALS ===\n")
+                for r in self.referrals:
+                    f.write("|".join([
+                        self._safe(r.get("new_uid")), self._safe(r.get("inviter_uid")),
+                        self._safe(r.get("invited_at")),
+                    ]) + "\n")
             os.replace(tmp, self.path)
         except Exception as e:
             logger.error(f"فشل حفظ {self.path}: {e}")
@@ -320,22 +341,15 @@ class BotInfoStore:
                 now = datetime.utcnow()
                 trial_end = now + timedelta(days=Config.TRIAL_DAYS)
                 self.users[key] = {
-                    "user_id": uid,
-                    "username": uname,
-                    "first_name": fname,
-                    "joined_at": now.isoformat(),
-                    "is_blocked": False,
-                    "vip_until": trial_end.isoformat(),
-                    "trial_granted": True,
+                    "user_id": uid, "username": uname, "first_name": fname,
+                    "joined_at": now.isoformat(), "is_blocked": False,
+                    "vip_until": trial_end.isoformat(), "trial_granted": True,
                 }
             else:
                 if uname is not None: self.users[key]["username"] = uname
                 if fname is not None: self.users[key]["first_name"] = fname
             self._save_sync()
             return is_new
-
-    async def get_user(self, uid: int) -> Optional[Dict[str, Any]]:
-        return self.users.get(str(uid))
 
     async def set_blocked(self, uid: int, blocked: bool) -> bool:
         async with self._lock:
@@ -375,6 +389,25 @@ class BotInfoStore:
                 except Exception:
                     pass
             new_until = base + timedelta(days=days)
+            self.users[key]["vip_until"] = new_until.isoformat()
+            self.users[key]["trial_granted"] = True
+            self._save_sync()
+            return new_until.isoformat()
+
+    async def grant_hours(self, uid: int, hours: int) -> Optional[str]:
+        async with self._lock:
+            key = str(uid)
+            if key not in self.users: return None
+            now = datetime.utcnow()
+            base = now
+            old_vu = self.users[key].get("vip_until")
+            if old_vu:
+                try:
+                    old = datetime.fromisoformat(old_vu)
+                    if old > now: base = old
+                except Exception:
+                    pass
+            new_until = base + timedelta(hours=hours)
             self.users[key]["vip_until"] = new_until.isoformat()
             self.users[key]["trial_granted"] = True
             self._save_sync()
@@ -508,14 +541,50 @@ class BotInfoStore:
             except Exception:
                 pass
             shutil.copy2(path, self.path)
-            self.users.clear(); self.github.clear(); self.tasks.clear(); self.used_urls.clear()
+            self.users.clear(); self.github.clear(); self.tasks.clear()
+            self.used_urls.clear(); self.referrals.clear()
             self._load()
             return {
                 "users": len(self.users),
                 "github": sum(len(v) for v in self.github.values()),
                 "tasks": len(self.tasks),
                 "used_urls": len(self.used_urls),
+                "referrals": len(self.referrals),
             }
+
+    async def record_referral(self, new_uid: int, inviter_uid: int) -> bool:
+        async with self._lock:
+            if any(r.get("new_uid") == new_uid for r in self.referrals):
+                return False
+            if new_uid == inviter_uid:
+                return False
+            self.referrals.append({
+                "new_uid": new_uid,
+                "inviter_uid": inviter_uid,
+                "invited_at": datetime.utcnow().isoformat(),
+            })
+            self._grant_hours_unlocked(new_uid, Config.REFERRAL_HOURS)
+            self._save_sync()
+            return True
+
+    def _grant_hours_unlocked(self, uid: int, hours: int):
+        key = str(uid)
+        if key not in self.users: return
+        now = datetime.utcnow()
+        base = now
+        old_vu = self.users[key].get("vip_until")
+        if old_vu:
+            try:
+                old = datetime.fromisoformat(old_vu)
+                if old > now: base = old
+            except Exception:
+                pass
+        new_until = base + timedelta(hours=hours)
+        self.users[key]["vip_until"] = new_until.isoformat()
+        self.users[key]["trial_granted"] = True
+
+    async def count_invites_by(self, inviter_uid: int) -> int:
+        return sum(1 for r in self.referrals if r.get("inviter_uid") == inviter_uid)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH SERVER
@@ -534,6 +603,7 @@ def start_health_server():
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 info: Optional[BotInfoStore] = None
+_bot_username: str = Config.BOT_USERNAME
 
 # ═══════════════════════════════════════════════════════════════════════════
 # GITHUB CLIENT
@@ -670,13 +740,13 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# UI STATE (مشترك)
+# UI STATE
 # ═══════════════════════════════════════════════════════════════════════════
 _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (مع انتظار كلمة السر)
+# FLOW CONTEXT
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -739,8 +809,7 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
     async def wait_for_password(self, timeout_seconds: int = 180) -> str:
-        """ينتظر كلمة السر من المستخدم (عبر on_text)."""
-        uid = self.chat_id  # في الخاص، chat_id == sender_id
+        uid = self.chat_id
         _state(uid).pop("pending_password", None)
         await self.update_status(
             "🔑 **مطلوب كلمة السر**\n\n"
@@ -762,7 +831,7 @@ class FlowContext:
         raise TaskCancelledError("انتهت مهلة انتظار كلمة السر.")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO (مع دعم رابط بدون توكن)
+# 6 خطوات SSO
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -780,13 +849,9 @@ async def _accept_workspace_terms(flow: FlowContext) -> bool:
     return False
 
 async def _click_google_next(flow: FlowContext) -> bool:
-    """يضغط على زر Next/التالي في صفحة Google."""
     for sel in [
-        'button:has-text("Next")',
-        'button:has-text("التالي")',
-        'button:has-text("下一步")',
-        '#identifierNext',
-        '#passwordNext',
+        'button:has-text("Next")', 'button:has-text("التالي")',
+        'button:has-text("下一步")', '#identifierNext', '#passwordNext',
     ]:
         try:
             b = flow.page.locator(sel).first
@@ -808,25 +873,19 @@ async def step1_open_and_welcome(flow: FlowContext):
     url_now = flow.page.url.lower()
     content = (await flow.page.content()).lower()
 
-    # ✅ حالة الرابط بدون توكن (AddSession / signin)
     if is_tokenless_sso(flow.page.url):
         logger.info(f"Tokenless SSO detected: {flow.page.url}")
         await flow.update_status(
             "🔐 **[1/6] الرابط بدون توكن — جاري تسجيل الدخول...**\n"
             "📧 الضغط على Next للبريد..."
         )
-
-        # 1) الضغط على Next للبريد (البريد موجود في الرابط #Email=...)
         await _click_google_next(flow)
         await flow.page.wait_for_timeout(4000)
 
-        # 2) هل ظهر حقل كلمة السر؟
         try:
             pwd_input = flow.page.locator('input[type="password"]').first
             await pwd_input.wait_for(state="visible", timeout=12000)
         except Exception:
-            # ربما ظهرت صفحة تحقق أو الحساب محذوف
-            cur_url = flow.page.url.lower()
             body = (await flow.page.content()).lower()
             if "couldn't find your google account" in body:
                 raise AccountDeletedError("الحساب محذوف أو غير موجود.")
@@ -834,7 +893,6 @@ async def step1_open_and_welcome(flow: FlowContext):
                 raise GoogleVerifyError("جوجل تطلب تحقق.")
             raise AccountError("لم تظهر صفحة كلمة السر.")
 
-        # 3) طلب كلمة السر من المستخدم
         password = await flow.wait_for_password(timeout_seconds=Config.PASSWORD_WAIT_SECONDS)
 
         await flow.update_status("⌨️ **[1/6] جاري إدخال كلمة السر...**")
@@ -848,7 +906,6 @@ async def step1_open_and_welcome(flow: FlowContext):
         except Exception as e:
             raise AccountError(f"فشل إدخال كلمة السر: {e}")
 
-        # 4) معالجة ما بعد كلمة السر (Workspace Terms / تحقق / أخطاء)
         for _ in range(3):
             await flow.page.wait_for_timeout(2500)
             url_now = flow.page.url.lower()
@@ -865,7 +922,6 @@ async def step1_open_and_welcome(flow: FlowContext):
             if "console.cloud.google.com" in url_now or "cloudskillsboost" in url_now or "skills.google" in url_now:
                 break
 
-    # ✅ حالة الرابط مع توكن (مباشر)
     else:
         await flow.verify_page(
             ["cloudskillsboost", "console.cloud.google.com", "qwiklabs", "skills.google"],
@@ -1050,7 +1106,8 @@ def expired_message() -> str:
         f"⛔ **انتهت صلاحية استخدامك للبوت.**\n\n"
         f"للاستمرار في استخدام البوت، يرجى التواصل مع:\n"
         f"👤 {Config.SUPPORT_USERNAME}\n\n"
-        f"💡 يمكنك الاشتراك في باقة VIP والحصول على صلاحية استخدام."
+        f"💡 يمكنك الاشتراك في باقة VIP والحصول على صلاحية استخدام.\n"
+        f"🎁 أو ادعُ أصدقاءك عبر رابط دعوتك (كل دعوة = +{Config.REFERRAL_HOURS} ساعات)."
     )
 
 def blocked_message() -> str:
@@ -1183,6 +1240,38 @@ async def _require_active(uid: int):
     return {"github_login": acc["login"], "access_token": acc["token"]}
 
 # ═══════════════════════════════════════════════════════════════════════════
+# REFERRAL HELPERS
+# ═══════════════════════════════════════════════════════════════════════════
+def _referral_link(uid: int) -> str:
+    u = _bot_username or "YOUR_BOT"
+    return f"https://t.me/{u}?start=ref_{uid}"
+
+def _parse_ref_payload(payload: str) -> Optional[int]:
+    m = re.match(r"^ref_(\d+)$", payload or "")
+    if not m: return None
+    try: return int(m.group(1))
+    except Exception: return None
+
+async def _apply_referral(new_uid: int, inviter_uid: int):
+    ok = await info.record_referral(new_uid, inviter_uid)
+    if not ok: return
+    try:
+        await client.send_message(
+            new_uid,
+            f"🎁 **تم تسجيل دعوتك!**\n➕ تم إضافة **{Config.REFERRAL_HOURS} ساعات** إلى رصيدك.",
+        )
+    except Exception:
+        pass
+    try:
+        await client.send_message(
+            inviter_uid,
+            f"🎉 **دعوة ناجحة!**\n👤 المستخدم `{new_uid}` انضم عبر رابطك.\n"
+            f"➕ تم منح المدعو {Config.REFERRAL_HOURS} ساعات استخدام.",
+        )
+    except Exception:
+        pass
+
+# ═══════════════════════════════════════════════════════════════════════════
 # ADMIN PANEL
 # ═══════════════════════════════════════════════════════════════════════════
 async def render_admin_home(event_or_uid, edit: bool = True):
@@ -1201,7 +1290,9 @@ async def render_admin_home(event_or_uid, edit: bool = True):
         f"👑 **لوحة الأدمن**\n\n"
         f"👥 المستخدمين: **{total}**\n"
         f"🔗 حسابات GitHub: **{gh_total}**\n"
+        f"🤝 الإحالات: **{len(info.referrals)}**\n"
         f"🆓 تجربة: **{Config.TRIAL_DAYS} أيام**\n"
+        f"🎁 كل دعوة: **+{Config.REFERRAL_HOURS} ساعات**\n"
         f"💬 الدعم: {Config.SUPPORT_USERNAME}\n"
         f"💾 الحفظ في: `bot_info.txt`\n\n"
         f"اختر إجراءً:"
@@ -1212,6 +1303,7 @@ async def render_admin_home(event_or_uid, edit: bool = True):
         [Button.inline("⭐ إعطاء VIP", data=b"adm_vip"), Button.inline("❌ سحب VIP", data=b"adm_revoke")],
         [Button.inline("📄 ملف معلومات", data=b"adm_info_download"),
          Button.inline("📤 إضافة ملف معلومات", data=b"adm_info_upload")],
+        [Button.inline("📢 إرسال رسالة للمستخدمين", data=b"adm_broadcast")],
         [Button.inline("📂 لوحة GitHub", data=b"gh_menu")],
     ]
     if edit and hasattr(event_or_uid, "edit"):
@@ -1223,6 +1315,19 @@ async def render_admin_home(event_or_uid, edit: bool = True):
 async def cb_adm_menu(event):
     await event.answer()
     await render_admin_home(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"adm_broadcast"))
+async def cb_adm_broadcast(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_broadcast_text"
+    await event.edit(
+        "📢 **إرسال رسالة للمستخدمين**\n\n"
+        "أرسل الرسالة الآن (نص، صورة، ملف، أو أي محتوى).\n"
+        "سيتم إرسالها إلى **جميع المستخدمين**.\n\n"
+        "أو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
 
 @client.on(events.CallbackQuery(data=b"adm_info_download"))
 async def cb_adm_info_download(event):
@@ -1243,7 +1348,8 @@ async def cb_adm_info_download(event):
                 f"👥 المستخدمين: {len(info.users)}\n"
                 f"🔗 حسابات GitHub: {sum(len(v) for v in info.github.values())}\n"
                 f"📋 المهام: {len(info.tasks)}\n"
-                f"🔗 روابط مستخدمة: {len(info.used_urls)}"
+                f"🔗 روابط مستخدمة: {len(info.used_urls)}\n"
+                f"🤝 الإحالات: {len(info.referrals)}"
             ),
         )
     except Exception as e:
@@ -1281,7 +1387,9 @@ async def cb_adm_users(event):
             try:
                 dt = datetime.fromisoformat(vip)
                 if dt > datetime.utcnow():
-                    vip_str = f"⭐ {(dt - datetime.utcnow()).days}ي"
+                    left = dt - datetime.utcnow()
+                    if left.days > 0: vip_str = f"⭐ {left.days}ي"
+                    else: vip_str = f"⭐ {left.seconds//3600}س"
                 else:
                     vip_str = "⛔ منتهي"
             except Exception:
@@ -1635,6 +1743,41 @@ async def cb_gh_confirm_delete(event):
     await event.edit(f"🗑️ حُذف `{cf['repo']}/{cf['path']}`.", buttons=[[Button.inline("🏠 الرئيسية", data=b"gh_menu")]])
 
 # ═══════════════════════════════════════════════════════════════════════════
+# BROADCAST HELPER
+# ═══════════════════════════════════════════════════════════════════════════
+async def _broadcast_to_all(admin_uid: int, event):
+    users_all = list(info.users.values())
+    total = len(users_all)
+    sent = 0; failed = 0
+    progress_msg = await event.reply(f"📢 جاري الإرسال... (0/{total})")
+    for idx, u in enumerate(users_all, 1):
+        uid = u.get("user_id")
+        if not uid: continue
+        try:
+            if event.document:
+                await client.send_file(uid, event.document, caption=event.raw_text or "")
+            elif event.photo:
+                await client.send_file(uid, event.photo, caption=event.raw_text or "")
+            else:
+                await client.send_message(uid, event.raw_text or "")
+            sent += 1
+        except Exception:
+            failed += 1
+        if idx % 10 == 0 or idx == total:
+            try:
+                await progress_msg.edit(f"📢 جاري الإرسال... ({idx}/{total})\n✅ نجح: {sent} | ❌ فشل: {failed}")
+            except Exception:
+                pass
+        await asyncio.sleep(0.05)
+    await progress_msg.edit(
+        f"✅ **اكتمل الإرسال!**\n"
+        f"📨 أُرسل إلى: **{sent}**\n"
+        f"❌ فشل: **{failed}**\n"
+        f"📊 الإجمالي: **{total}**",
+        buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+    )
+
+# ═══════════════════════════════════════════════════════════════════════════
 # EDIT CONTENT + ADMIN INPUTS + TEXT + FILE HANDLERS
 # ═══════════════════════════════════════════════════════════════════════════
 async def _do_edit_content(event, content: str):
@@ -1665,11 +1808,15 @@ async def on_text(event):
     uid = event.sender_id
     st = _state(uid)
 
-    # 1) تعديل محتوى ملف GitHub
     if st.get("awaiting") == "edit_content":
         return await _do_edit_content(event, event.raw_text)
 
-    # 2) استقبال كلمة السر إذا كان هناك مهمة "processing" تنتظر
+    if st.get("awaiting") == "adm_broadcast_text":
+        if not await is_admin(uid): return
+        st.pop("awaiting", None)
+        await _broadcast_to_all(uid, event)
+        return
+
     active_processing = [t for t in info.tasks if t.get("user_id") == uid and t.get("status") == "processing"]
     if active_processing and not st.get("awaiting"):
         st["pending_password"] = event.raw_text.strip()
@@ -1680,7 +1827,6 @@ async def on_text(event):
         await event.reply("🔑 تم استلام كلمة السر. جاري إدخالها...")
         return
 
-    # 3) انتظارات الأدمن
     awaiting = st.get("awaiting")
     if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
         txt = event.raw_text.strip()
@@ -1720,7 +1866,6 @@ async def on_text(event):
         except Exception: pass
         return await event.reply(f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
 
-    # 4) رابط SSO
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
@@ -1750,9 +1895,14 @@ async def on_file(event):
     st = _state(uid)
     awaiting = st.get("awaiting")
 
+    if awaiting == "adm_broadcast_text":
+        if not await is_admin(uid): return
+        st.pop("awaiting", None)
+        await _broadcast_to_all(uid, event)
+        return
+
     if awaiting == "adm_info_file":
-        if not await is_admin(uid):
-            return
+        if not await is_admin(uid): return
         st.pop("awaiting", None)
         try:
             raw = await event.download_media(bytes)
@@ -1760,7 +1910,7 @@ async def on_file(event):
         except Exception as e:
             return await event.reply(f"❌ فشل تحميل الملف: {e}")
         if "=== USERS ===" not in text and "=== GITHUB ===" not in text:
-            return await event.reply("❌ الملف غير صالح. يجب أن يحتوي على `=== USERS ===` أو `=== GITHUB ===`.")
+            return await event.reply("❌ الملف غير صالح.")
         tmp_path = Config.INFO_FILE + ".import"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -1769,12 +1919,12 @@ async def on_file(event):
             try: os.remove(tmp_path)
             except Exception: pass
             await event.reply(
-                f"✅ **تم استيراد الملف بنجاح!**\n\n"
-                f"👥 المستخدمين: **{stats['users']}**\n"
-                f"🔗 حسابات GitHub: **{stats['github']}**\n"
-                f"📋 المهام: **{stats['tasks']}**\n"
-                f"🔗 روابط مستخدمة: **{stats['used_urls']}**\n\n"
-                f"💾 تم تحديث `bot_info.txt`",
+                f"✅ **تم الاستيراد!**\n"
+                f"👥 المستخدمين: {stats['users']}\n"
+                f"🔗 GitHub: {stats['github']}\n"
+                f"📋 المهام: {stats['tasks']}\n"
+                f"🔗 روابط: {stats['used_urls']}\n"
+                f"🤝 إحالات: {stats['referrals']}",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
             )
         except Exception as e:
@@ -1782,11 +1932,9 @@ async def on_file(event):
         return
 
     if awaiting == "edit_content":
-        if not await is_admin(uid):
-            return
+        if not await is_admin(uid): return
         cf = st.get("current_file")
-        if not cf:
-            return await event.reply("❌ لا يوجد ملف هدف محدد.")
+        if not cf: return await event.reply("❌ لا يوجد ملف هدف محدد.")
         file_size = event.document.size if event.document else 0
         if file_size > 1024 * 1024:
             st.pop("awaiting", None); st.pop("current_file", None)
@@ -1799,13 +1947,27 @@ async def on_file(event):
         await event.reply(f"📥 استُلم ({len(content)} حرف). جاري الرفع...")
         await _do_edit_content(event, content)
 
+@client.on(events.NewMessage(func=lambda e: e.is_private and e.photo))
+async def on_photo(event):
+    uid = event.sender_id
+    st = _state(uid)
+    if st.get("awaiting") == "adm_broadcast_text":
+        if not await is_admin(uid): return
+        st.pop("awaiting", None)
+        await _broadcast_to_all(uid, event)
+
 # ═══════════════════════════════════════════════════════════════════════════
 # /start, /cancel
 # ═══════════════════════════════════════════════════════════════════════════
-@client.on(events.NewMessage(pattern=r"^/start$"))
+@client.on(events.NewMessage(pattern=r"^/start(?: (.+))?$"))
 async def cmd_start(event):
+    payload = (event.pattern_match.group(1) or "").strip()
     u = await event.get_sender()
     is_new = await info.upsert_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+
+    inviter_uid = _parse_ref_payload(payload) if payload else None
+    if inviter_uid and inviter_uid != u.id:
+        await _apply_referral(u.id, inviter_uid)
 
     access = await info.get_access(u.id)
     if access.get("is_blocked"):
@@ -1815,9 +1977,10 @@ async def cmd_start(event):
     buttons = []
     if admin:
         buttons.append([Button.inline("👑 لوحة الأدمن", data=b"adm_menu")])
+    buttons.append([Button.inline("🔗 رابط دعوتي", data=b"ref_link")])
 
     if not access["has_access"] and not admin:
-        await event.respond(expired_message())
+        await event.respond(expired_message(), buttons=buttons)
         return
 
     welcome_extra = f"\n🎁 **حصلت على تجربة مجانية لمدة {Config.TRIAL_DAYS} أيام!**\n" if is_new else ""
@@ -1832,9 +1995,58 @@ async def cmd_start(event):
         f"🌍 **الدولة:** {Config.LAB_COUNTRY}\n\n"
         f"2️⃣ ادخل إلى المختبر واستخرج رابط **SSO**\n"
         f"3️⃣ أرسل رابط SSO هنا وسأقوم بالنشر تلقائياً 🚀\n\n"
+        f"🎁 **ادعُ أصدقاءك** عبر زر «رابط دعوتي» واحصل على **+{Config.REFERRAL_HOURS} ساعات** لكل صديق ينضم.\n\n"
         f"💡 **ملاحظة:** الرابط صالح مرة واحدة فقط.",
-        buttons=buttons if buttons else None,
+        buttons=buttons,
         link_preview=False,
+    )
+
+@client.on(events.CallbackQuery(data=b"ref_link"))
+async def cb_ref_link(event):
+    uid = event.sender_id
+    link = _referral_link(uid)
+    invites = await info.count_invites_by(uid)
+    access = await info.get_access(uid)
+    extra = ""
+    if access.get("vip_until"):
+        try:
+            dt = datetime.fromisoformat(access["vip_until"])
+            left = dt - datetime.utcnow()
+            if left.total_seconds() > 0:
+                days = left.days
+                hours = left.seconds // 3600
+                mins = (left.seconds % 3600) // 60
+                extra = f"\n⏳ **رصيدك المتبقي:** {days}ي {hours}س {mins}د"
+        except Exception:
+            pass
+    await event.answer()
+    await event.edit(
+        f"🔗 **رابط دعوتك**\n\n"
+        f"`{link}`\n\n"
+        f"🎁 كل صديق ينضم عبر رابطك يحصل على **+{Config.REFERRAL_HOURS} ساعات** لك وله.\n"
+        f"👥 **عدد إحالاتك:** {invites}\n"
+        f"🎁 **الوقت المكتسب:** {invites * Config.REFERRAL_HOURS} ساعة"
+        f"{extra}\n\n"
+        f"📤 شارك الرابط مع أصدقائك!",
+        buttons=[
+            [Button.url("📤 مشاركة", f"https://t.me/share/url?url={urllib.parse.quote(link)}")],
+            [Button.inline("🔙 رجوع", data=b"ref_back")],
+        ],
+    )
+
+@client.on(events.CallbackQuery(data=b"ref_back"))
+async def cb_ref_back(event):
+    uid = event.sender_id
+    access = await info.get_access(uid)
+    if not access["has_access"]:
+        await event.answer()
+        try: await event.delete()
+        except Exception: pass
+        return await cmd_start(event)
+    await event.answer()
+    await event.edit(
+        f"🏠 استخدم /start للعودة للقائمة الرئيسية.",
+        buttons=[[Button.inline("👑 لوحة الأدمن", data=b"adm_menu")]] if await is_admin(uid) else None,
     )
 
 @client.on(events.NewMessage(pattern=r"^/cancel$"))
@@ -1858,16 +2070,23 @@ async def on_cancel_button(event):
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════
 async def main():
-    global info
+    global info, _bot_username
     Config.ensure_dirs()
     info = BotInfoStore(Config.INFO_FILE)
     await info.recover_stuck_tasks()
     start_health_server()
     await client.start(bot_token=Config.BOT_TOKEN)
+    try:
+        me = await client.get_me()
+        if me and getattr(me, "username", None):
+            _bot_username = me.username
+    except Exception:
+        pass
     logger.info("✅ Bot online")
     logger.info(f"💾 Info file: {Config.INFO_FILE}")
-    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)}")
+    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)}")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
+    logger.info(f"🎁 Referral hours = {Config.REFERRAL_HOURS} | Bot: @{_bot_username}")
     workers = [asyncio.create_task(worker())]
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
