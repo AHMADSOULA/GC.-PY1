@@ -3,13 +3,13 @@
 """
 Cloud Run Auto-Deploy Bot + Admin Panel + VIP + Trial 7d + Ban + GitHub Admin Only
 ====================================================================================
+- رسالة /start جميلة مع رابط Lab + المدة + الدولة.
 - 6 خطوات SSO سريعة بدون صور أثناء العمل.
-- بعد الضغط على Create: يتحقق إن بدأ النشر فعلاً؛ إذا بقيت الصفحة أو ظهرت رسالة
-  "already exists" → ServiceExistsError → صورة + رسالة + توقف.
+- صورة + رسالة عند الخطأ / رابط مستخدم / حساب محذوف / خدمة موجودة.
 - VLESS + مدة + دولة عند النجاح.
 - GitHub للأدمن فقط.
-- حفظ جميع المعلومات (مستخدمين + GitHub + مهام + روابط) في bot_info.txt
-- زر 📄 ملف معلومات + زر 📤 إضافة ملف معلومات في لوحة الأدمن.
+- حفظ المستخدمين + GitHub + المهام في bot_info.txt
+- 📄 تصدير / 📤 استيراد bot_info.txt
 """
 
 import asyncio
@@ -75,6 +75,15 @@ class Config:
 
     TRIAL_DAYS = int(_env("TRIAL_DAYS", "7"))
     SUPPORT_USERNAME = _env("SUPPORT_USERNAME", "@DDarkNetConfigs_1")
+
+    LAB_URL = _env(
+        "LAB_URL",
+        "https://www.skills.google/focuses/49757"
+        "?catalog_rank=%7B%22rank%22%3A4%2C%22num_filters%22%3A0%2C%22has_search%22%3Atrue%7D"
+        "&parent=catalog&search_id=108339537"
+    )
+    LAB_DURATION = _env("LAB_DURATION", "1:30")
+    LAB_COUNTRY = _env("LAB_COUNTRY", "🇺🇸 أمريكا")
 
     @classmethod
     def ensure_dirs(cls):
@@ -169,14 +178,6 @@ def country_from_region(region: str) -> str:
 
 # ═══════════════════════════════════════════════════════════════════════════
 # BOT INFO TXT STORAGE
-# === USERS ===
-# user_id|username|first_name|joined_at|is_blocked|vip_until|trial_granted
-# === GITHUB ===
-# user_id|login|token|linked_at|active
-# === TASKS ===
-# id|user_id|chat_id|message_id|sso_url|status|project_id|deploy_url|error|created_at|started_at|finished_at
-# === USED_URLS ===
-# sso_url|project_id|used_at|deploy_url
 # ═══════════════════════════════════════════════════════════════════════════
 class BotInfoStore:
     def __init__(self, path: str):
@@ -291,7 +292,6 @@ class BotInfoStore:
         except Exception as e:
             logger.error(f"فشل حفظ {self.path}: {e}")
 
-    # ---- Users ----
     async def upsert_user(self, uid: int, uname: Optional[str], fname: Optional[str]) -> bool:
         async with self._lock:
             key = str(uid)
@@ -376,7 +376,6 @@ class BotInfoStore:
     async def count_users(self) -> int:
         return len(self.users)
 
-    # ---- GitHub ----
     async def add_github(self, uid: int, login: str, token: str):
         async with self._lock:
             key = str(uid)
@@ -416,7 +415,6 @@ class BotInfoStore:
             self.github[key] = accs
             self._save_sync()
 
-    # ---- Tasks / UsedURLs ----
     async def add_task(self, uid, chat_id, msg_id, url):
         async with self._lock:
             new_id = (max([t.get("id") or 0 for t in self.tasks]) if self.tasks else 0) + 1
@@ -479,7 +477,6 @@ class BotInfoStore:
             })
             self._save_sync()
 
-    # ---- Export / Import ----
     def export_path(self) -> str:
         return self.path
 
@@ -800,7 +797,6 @@ async def step4_create_service(flow: FlowContext):
     await flow.page.wait_for_timeout(7000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
-    # فحص مبكر
     try:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text or "service already exists" in body_text:
@@ -810,7 +806,6 @@ async def step4_create_service(flow: FlowContext):
     except Exception:
         pass
 
-    # 1) إدخال رابط الحاوية
     try:
         label = flow.page.get_by_text("Container Image URL").first
         await label.click(timeout=15000)
@@ -826,7 +821,6 @@ async def step4_create_service(flow: FlowContext):
 
     await flow.page.wait_for_timeout(5000)
 
-    # 2) Instance-based (اختياري)
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
         if await radio.is_visible(timeout=3000):
@@ -839,13 +833,11 @@ async def step4_create_service(flow: FlowContext):
         except Exception:
             pass
 
-    # 3) Allow public access (اختياري)
     try:
         await flow.page.get_by_role("radio", name="Allow public access").click(timeout=4000)
     except Exception:
         pass
 
-    # 4) Hide + End + Create
     try:
         await flow.page.get_by_role("button", name="Hide").click(timeout=1500)
     except Exception:
@@ -861,9 +853,6 @@ async def step4_create_service(flow: FlowContext):
             raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
         raise Exception(f"فشل الضغط على Create: {e}")
 
-    # ═══════════════════════════════════════════════════════════════════
-    # فحص بعد Create: هل بدأ النشر فعلاً؟
-    # ═══════════════════════════════════════════════════════════════════
     started = False
     deadline = time.time() + 30
     while time.time() < deadline:
@@ -1616,7 +1605,6 @@ async def on_file(event):
     st = _state(uid)
     awaiting = st.get("awaiting")
 
-    # 📤 استيراد ملف معلومات
     if awaiting == "adm_info_file":
         if not await is_admin(uid):
             return
@@ -1648,7 +1636,6 @@ async def on_file(event):
             await event.reply(f"❌ فشل الاستيراد: {e}")
         return
 
-    # ✏️ تعديل محتوى ملف GitHub
     if awaiting == "edit_content":
         if not await is_admin(uid):
             return
@@ -1688,23 +1675,21 @@ async def cmd_start(event):
         await event.respond(expired_message())
         return
 
-    if access["reason"] == "vip" and access["vip_until"]:
-        try:
-            dt = datetime.fromisoformat(access["vip_until"])
-            days_left = max((dt - datetime.utcnow()).days, 0)
-            status_line = f"⭐ **VIP** — متبقي {days_left} يوم"
-        except Exception:
-            status_line = "⭐ **VIP**"
-    else:
-        status_line = "🆓 **تجربة مجانية**"
-
-    welcome_extra = f"\n🎁 حصلت على تجربة مجانية لمدة **{Config.TRIAL_DAYS} أيام**!\n" if is_new else ""
+    welcome_extra = f"\n🎁 **حصلت على تجربة مجانية لمدة {Config.TRIAL_DAYS} أيام!**\n" if is_new else ""
 
     await event.respond(
-        f"👋 أهلاً {u.first_name or 'صديقي'}!\n{welcome_extra}\n"
-        f"📊 حالتك: {status_line}\n\n"
-        f"🚀 أرسل رابط SSO للنشر التلقائي.",
+        f"✨ **أهلاً بك {u.first_name or 'صديقي'}!** ✨\n"
+        f"{welcome_extra}\n"
+        f"📌 **طريقة الاستخدام:**\n"
+        f"1️⃣ افتح رابط المختبر التالي:\n"
+        f"🔗 [اضغط هنا لفتح Lab]({Config.LAB_URL})\n\n"
+        f"⏱ **مدة المختبر:** {Config.LAB_DURATION}\n"
+        f"🌍 **الدولة:** {Config.LAB_COUNTRY}\n\n"
+        f"2️⃣ ادخل إلى المختبر واستخرج رابط **SSO**\n"
+        f"3️⃣ أرسل رابط SSO هنا وسأقوم بالنشر تلقائياً 🚀\n\n"
+        f"💡 **ملاحظة:** الرابط صالح مرة واحدة فقط.",
         buttons=buttons if buttons else None,
+        link_preview=False,
     )
 
 @client.on(events.NewMessage(pattern=r"^/cancel$"))
