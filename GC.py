@@ -4,10 +4,12 @@
 Cloud Run Auto-Deploy Bot + Admin Panel + VIP + Trial 7d + Ban + GitHub Admin Only
 ====================================================================================
 - 6 خطوات SSO سريعة بدون صور أثناء العمل.
+- بعد الضغط على Create: يتحقق إن بدأ النشر فعلاً؛ إذا بقيت الصفحة أو ظهرت رسالة
+  "already exists" → ServiceExistsError → صورة + رسالة + توقف.
 - VLESS + مدة + دولة عند النجاح.
 - GitHub للأدمن فقط.
-- حفظ جميع المعلومات (مستخدمين + GitHub + مهام) في ملف نصي واحد: bot_info.txt
-- زر 📄 ملف معلومات (يرسل الملف) + زر 📤 إضافة ملف معلومات (يستورد الملف).
+- حفظ جميع المعلومات (مستخدمين + GitHub + مهام + روابط) في bot_info.txt
+- زر 📄 ملف معلومات + زر 📤 إضافة ملف معلومات في لوحة الأدمن.
 """
 
 import asyncio
@@ -166,26 +168,20 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# BOT INFO TXT STORAGE (بدل JSON)
-# بنية الملف:
+# BOT INFO TXT STORAGE
 # === USERS ===
 # user_id|username|first_name|joined_at|is_blocked|vip_until|trial_granted
-# ...
 # === GITHUB ===
 # user_id|login|token|linked_at|active
-# ...
 # === TASKS ===
 # id|user_id|chat_id|message_id|sso_url|status|project_id|deploy_url|error|created_at|started_at|finished_at
-# ...
 # === USED_URLS ===
 # sso_url|project_id|used_at|deploy_url
-# ...
 # ═══════════════════════════════════════════════════════════════════════════
 class BotInfoStore:
     def __init__(self, path: str):
         self.path = path
         self._lock = asyncio.Lock()
-        # الحالة
         self.users: Dict[str, Dict[str, Any]] = {}
         self.github: Dict[str, List[Dict[str, Any]]] = {}
         self.tasks: List[Dict[str, Any]] = []
@@ -248,7 +244,7 @@ class BotInfoStore:
                         while len(parts) < 4: parts.append("")
                         url, pid, used_at, dep = parts[:4]
                         self.used_urls.append({"sso_url": url, "project_id": pid, "used_at": used_at, "deploy_url": dep})
-            logger.info(f"📥 تم استيراد {len(self.users)} مستخدم و {sum(len(v) for v in self.github.values())} حساب GitHub من bot_info.txt")
+            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} حساب GitHub")
         except Exception as e:
             logger.warning(f"فشل تحميل {self.path}: {e}")
 
@@ -488,17 +484,13 @@ class BotInfoStore:
         return self.path
 
     async def import_from_file(self, path: str) -> Dict[str, int]:
-        """يستورد ملف نصي جديد ويستبدل كل الحالة الحالية"""
         async with self._lock:
-            # احتياطي: نسخة من القديم
             try:
                 if os.path.exists(self.path):
                     shutil.copy2(self.path, self.path + ".bak")
             except Exception:
                 pass
-            # استبدال الملف
             shutil.copy2(path, self.path)
-            # إعادة تحميل
             self.users.clear(); self.github.clear(); self.tasks.clear(); self.used_urls.clear()
             self._load()
             return {
@@ -808,6 +800,7 @@ async def step4_create_service(flow: FlowContext):
     await flow.page.wait_for_timeout(7000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
+    # فحص مبكر
     try:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text or "service already exists" in body_text:
@@ -817,6 +810,7 @@ async def step4_create_service(flow: FlowContext):
     except Exception:
         pass
 
+    # 1) إدخال رابط الحاوية
     try:
         label = flow.page.get_by_text("Container Image URL").first
         await label.click(timeout=15000)
@@ -832,6 +826,7 @@ async def step4_create_service(flow: FlowContext):
 
     await flow.page.wait_for_timeout(5000)
 
+    # 2) Instance-based (اختياري)
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
         if await radio.is_visible(timeout=3000):
@@ -844,18 +839,20 @@ async def step4_create_service(flow: FlowContext):
         except Exception:
             pass
 
+    # 3) Allow public access (اختياري)
     try:
         await flow.page.get_by_role("radio", name="Allow public access").click(timeout=4000)
     except Exception:
         pass
 
+    # 4) Hide + End + Create
     try:
         await flow.page.get_by_role("button", name="Hide").click(timeout=1500)
     except Exception:
         pass
-
     await flow.page.keyboard.press("End")
     await flow.page.wait_for_timeout(1500)
+
     try:
         await flow.page.get_by_role("button", name="Create").click(force=True)
     except Exception as e:
@@ -864,15 +861,33 @@ async def step4_create_service(flow: FlowContext):
             raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
         raise Exception(f"فشل الضغط على Create: {e}")
 
-    await flow.page.wait_for_timeout(3000)
-    try:
+    # ═══════════════════════════════════════════════════════════════════
+    # فحص بعد Create: هل بدأ النشر فعلاً؟
+    # ═══════════════════════════════════════════════════════════════════
+    started = False
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        await flow.page.wait_for_timeout(1000)
+        cur_url = flow.page.url.lower()
         body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
-    except ServiceExistsError:
-        raise
-    except Exception:
-        pass
+
+        if "already exists" in body_text or "service already exists" in body_text or "الخدمة موجودة بالفعل" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+
+        if ("/run/detail" in cur_url or "/run/services" in cur_url
+                or ("run.app" in body_text and 'href="http' in body_text)
+                or "deploying" in body_text or "جاري النشر" in body_text):
+            started = True
+            break
+
+        if "error" in body_text and "create" not in cur_url:
+            started = True
+            break
+
+    if not started:
+        raise ServiceExistsError(
+            "توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع (لم يبدأ النشر بعد الضغط على Create)."
+        )
 
 async def step5_wait_deploy(flow: FlowContext) -> str:
     await flow.update_status(f"⏳ **[5/6] انتظار النشر...**\n📦 `{flow.project_id}`")
@@ -985,8 +1000,14 @@ async def process_task(task: Dict[str, Any]):
             await flow.send_error_photo(f"🚫 **الحساب محذوف أو غير موجود!**\n\n📦 المشروع: `{project}`\n🔍 السبب: {str(ade)}")
         await info.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
+        logger.warning(f"Task #{tid} service exists: {see}")
         if flow:
-            await flow.send_error_photo(f"⚠️ **الخدمة موجودة مسبقاً!**\n\n📦 المشروع: `{project}`\n🚫 توجد خدمة Cloud Run بنفس الاسم.")
+            await flow.send_error_photo(
+                f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
+                f"📦 المشروع: `{project}`\n"
+                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع.\n\n"
+                f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر."
+            )
         await info.update_task(tid, status="failed", error="service_exists", finished_at=datetime.utcnow().isoformat())
     except PageMismatchError as pme:
         if flow: await flow.send_error_photo(f"🚫 **صفحة غير متوقعة:**\n{str(pme)[:300]}")
@@ -1091,8 +1112,7 @@ async def cb_adm_info_download(event):
         return await event.answer("للمشرف فقط.", alert=True)
     await event.answer("جاري تحضير الملف...")
     path = info.export_path()
-    if not os.path.exists(path):
-        info._save_sync()
+    info._save_sync()
     try:
         bio = io.BytesIO(open(path, "rb").read())
         bio.name = "bot_info.txt"
@@ -1596,7 +1616,7 @@ async def on_file(event):
     st = _state(uid)
     awaiting = st.get("awaiting")
 
-    # 📤 استيراد ملف معلومات (للمشرف فقط)
+    # 📤 استيراد ملف معلومات
     if awaiting == "adm_info_file":
         if not await is_admin(uid):
             return
@@ -1607,8 +1627,7 @@ async def on_file(event):
         except Exception as e:
             return await event.reply(f"❌ فشل تحميل الملف: {e}")
         if "=== USERS ===" not in text and "=== GITHUB ===" not in text:
-            return await event.reply("❌ الملف غير صالح. يجب أن يحتوي على أقسام مثل `=== USERS ===`.")
-        # حفظ مؤقت
+            return await event.reply("❌ الملف غير صالح. يجب أن يحتوي على `=== USERS ===` أو `=== GITHUB ===`.")
         tmp_path = Config.INFO_FILE + ".import"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
