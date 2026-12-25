@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot + Admin Panel + VIP + Trial 7d + Ban + GitHub Admin Only
-====================================================================================
-- رسالة /start جميلة مع رابط Lab + المدة + الدولة.
-- 6 خطوات SSO سريعة بدون صور أثناء العمل.
-- صورة + رسالة عند الخطأ / رابط مستخدم / حساب محذوف / خدمة موجودة.
-- VLESS + مدة + دولة عند النجاح.
+Cloud Run Auto-Deploy Bot — Full Edition
+========================================
+- اكتشاف تلقائي لنوع SSO: مع توكن (مباشر) أو بدون (يطلب كلمة السر).
+- 6 خطوات SSO سريعة، بدون صور أثناء العمل، صورة + رسالة عند الخطأ.
+- VLESS + المدة + الدولة عند النجاح.
 - GitHub للأدمن فقط.
-- حفظ المستخدمين + GitHub + المهام في bot_info.txt
-- 📄 تصدير / 📤 استيراد bot_info.txt
+- حفظ جميع البيانات في bot_info.txt (تصدير/استيراد).
+- VIP / تجربة 7 أيام / حظر عبر ID.
+- رسالة /start جميلة مع رابط Lab.
 """
 
 import asyncio
@@ -84,6 +84,8 @@ class Config:
     )
     LAB_DURATION = _env("LAB_DURATION", "1:30")
     LAB_COUNTRY = _env("LAB_COUNTRY", "🇺🇸 أمريكا")
+
+    PASSWORD_WAIT_SECONDS = int(_env("PASSWORD_WAIT_SECONDS", "180"))
 
     @classmethod
     def ensure_dirs(cls):
@@ -161,8 +163,15 @@ class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
+    """يستخرج Project ID من أي رابط SSO."""
+    # محاولة 1: qwiklabs-gcp-...
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
-    return m.group(1) if m else None
+    if m: return m.group(1)
+    # محاولة 2: project=...
+    m = re.search(r"project(?:%3D|=)([a-zA-Z0-9\-]+)", url or "")
+    if m and m.group(1).startswith(("qwiklabs", "gcp-", "project-")):
+        return m.group(1)
+    return None
 
 def extract_domain_from_service_url(s: str) -> str:
     s = (s or "").strip()
@@ -175,6 +184,17 @@ def extract_region_from_host(host: str) -> str:
 
 def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
+
+def is_tokenless_sso(url: str) -> bool:
+    """يكتشف إن كان الرابط يحتاج تسجيل دخول (كلمة سر)."""
+    u = (url or "").lower()
+    return (
+        "accounts.google.com/addsession" in u
+        or "accounts.google.com/v3/signin/identifier" in u
+        or "accounts.google.com/signin/v2/identifier" in u
+        or "accounts.google.com/v3/signin" in u
+        or ("accounts.google.com" in u and "continue=https://console.cloud.google.com" in u)
+    )
 
 # ═══════════════════════════════════════════════════════════════════════════
 # BOT INFO TXT STORAGE
@@ -650,7 +670,13 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT
+# UI STATE (مشترك)
+# ═══════════════════════════════════════════════════════════════════════════
+_ui_state: Dict[int, Dict[str, Any]] = {}
+def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLOW CONTEXT (مع انتظار كلمة السر)
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -712,8 +738,31 @@ class FlowContext:
 
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
+    async def wait_for_password(self, timeout_seconds: int = 180) -> str:
+        """ينتظر كلمة السر من المستخدم (عبر on_text)."""
+        uid = self.chat_id  # في الخاص، chat_id == sender_id
+        _state(uid).pop("pending_password", None)
+        await self.update_status(
+            "🔑 **مطلوب كلمة السر**\n\n"
+            "📧 أدخل كلمة سر الحساب في Google (كلمة سر الحساب التجريبي من المختبر).\n"
+            "⚠️ الرابط لا يحتوي على جلسة صالحة، لذا نحتاج كلمة السر لإكمال تسجيل الدخول.\n\n"
+            "⏳ ينتظر... (الحد الأقصى 3 دقائق)",
+            buttons=[[Button.inline("❌ إلغاء", data=f"cancel_{self.task_id}".encode())]],
+        )
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            await asyncio.sleep(2)
+            if await info.get_task_status(self.task_id) == "cancelled":
+                raise TaskCancelledError("تم إلغاء العملية.")
+            st = _state(uid)
+            pwd = st.get("pending_password")
+            if pwd:
+                st.pop("pending_password", None)
+                return pwd
+        raise TaskCancelledError("انتهت مهلة انتظار كلمة السر.")
+
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO
+# 6 خطوات SSO (مع دعم رابط بدون توكن)
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -730,20 +779,106 @@ async def _accept_workspace_terms(flow: FlowContext) -> bool:
                 continue
     return False
 
+async def _click_google_next(flow: FlowContext) -> bool:
+    """يضغط على زر Next/التالي في صفحة Google."""
+    for sel in [
+        'button:has-text("Next")',
+        'button:has-text("التالي")',
+        'button:has-text("下一步")',
+        '#identifierNext',
+        '#passwordNext',
+    ]:
+        try:
+            b = flow.page.locator(sel).first
+            if await b.is_visible(timeout=2500):
+                await b.click()
+                return True
+        except Exception:
+            continue
+    try:
+        await flow.page.keyboard.press("Enter")
+        return True
+    except Exception:
+        return False
+
 async def step1_open_and_welcome(flow: FlowContext):
-    await flow.update_status("⏳ **[1/6] فتح الرابط وتجاوز الترحيب...**")
+    await flow.update_status("⏳ **[1/6] فتح الرابط...**")
     await flow.page.wait_for_timeout(1500)
-    await flow.verify_page(["cloudskillsboost", "console.cloud.google.com", "qwiklabs"], "الترحيب")
 
-    url = flow.page.url.lower()
+    url_now = flow.page.url.lower()
     content = (await flow.page.content()).lower()
-    if "workspacetermsofservice" in url or "welcome to your new account" in content:
-        clicked = await _accept_workspace_terms(flow)
-        if not clicked:
-            try: await flow.page.keyboard.press("Enter")
-            except Exception: pass
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
 
+    # ✅ حالة الرابط بدون توكن (AddSession / signin)
+    if is_tokenless_sso(flow.page.url):
+        logger.info(f"Tokenless SSO detected: {flow.page.url}")
+        await flow.update_status(
+            "🔐 **[1/6] الرابط بدون توكن — جاري تسجيل الدخول...**\n"
+            "📧 الضغط على Next للبريد..."
+        )
+
+        # 1) الضغط على Next للبريد (البريد موجود في الرابط #Email=...)
+        await _click_google_next(flow)
+        await flow.page.wait_for_timeout(4000)
+
+        # 2) هل ظهر حقل كلمة السر؟
+        try:
+            pwd_input = flow.page.locator('input[type="password"]').first
+            await pwd_input.wait_for(state="visible", timeout=12000)
+        except Exception:
+            # ربما ظهرت صفحة تحقق أو الحساب محذوف
+            cur_url = flow.page.url.lower()
+            body = (await flow.page.content()).lower()
+            if "couldn't find your google account" in body:
+                raise AccountDeletedError("الحساب محذوف أو غير موجود.")
+            if "verify it's you" in body or "2-step verification" in body:
+                raise GoogleVerifyError("جوجل تطلب تحقق.")
+            raise AccountError("لم تظهر صفحة كلمة السر.")
+
+        # 3) طلب كلمة السر من المستخدم
+        password = await flow.wait_for_password(timeout_seconds=Config.PASSWORD_WAIT_SECONDS)
+
+        await flow.update_status("⌨️ **[1/6] جاري إدخال كلمة السر...**")
+        try:
+            pwd_input = flow.page.locator('input[type="password"]').first
+            await pwd_input.click()
+            await pwd_input.fill(password)
+            await flow.page.wait_for_timeout(400)
+            await _click_google_next(flow)
+            await flow.page.wait_for_timeout(6000)
+        except Exception as e:
+            raise AccountError(f"فشل إدخال كلمة السر: {e}")
+
+        # 4) معالجة ما بعد كلمة السر (Workspace Terms / تحقق / أخطاء)
+        for _ in range(3):
+            await flow.page.wait_for_timeout(2500)
+            url_now = flow.page.url.lower()
+            content = (await flow.page.content()).lower()
+
+            if "couldn't find your google account" in content or "wrong password" in content:
+                raise AccountError("كلمة السر غير صحيحة أو الحساب غير موجود.")
+            if "verify it's you" in content or "2-step verification" in content:
+                raise GoogleVerifyError("جوجل تطلب تحقق ثنائي.")
+            if "workspacetermsofservice" in url_now or "welcome to your new account" in content:
+                await _accept_workspace_terms(flow)
+                await flow.page.wait_for_timeout(2000)
+                continue
+            if "console.cloud.google.com" in url_now or "cloudskillsboost" in url_now or "skills.google" in url_now:
+                break
+
+    # ✅ حالة الرابط مع توكن (مباشر)
+    else:
+        await flow.verify_page(
+            ["cloudskillsboost", "console.cloud.google.com", "qwiklabs", "skills.google"],
+            "الترحيب"
+        )
+        if "workspacetermsofservice" in url_now or "welcome to your new account" in content:
+            clicked = await _accept_workspace_terms(flow)
+            if not clicked:
+                try: await flow.page.keyboard.press("Enter")
+                except Exception: pass
+            await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
+
+    await flow.update_status("👋 **[2/6] تجاوز الترحيب...**")
     try:
         await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=6000)
     except Exception:
@@ -1042,12 +1177,6 @@ async def is_admin(uid: int) -> bool:
     except Exception:
         return False
 
-# ═══════════════════════════════════════════════════════════════════════════
-# UI STATE
-# ═══════════════════════════════════════════════════════════════════════════
-_ui_state: Dict[int, Dict[str, Any]] = {}
-def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
-
 async def _require_active(uid: int):
     acc = await info.get_active_github(uid)
     if not acc: return None
@@ -1202,6 +1331,7 @@ async def cb_adm_cancel(event):
     uid = event.sender_id
     _state(uid).pop("awaiting", None)
     _state(uid).pop("adm_target", None)
+    _state(uid).pop("pending_password", None)
     await event.answer("أُلغي.")
     await render_admin_home(event, edit=True)
 
@@ -1535,9 +1665,22 @@ async def on_text(event):
     uid = event.sender_id
     st = _state(uid)
 
+    # 1) تعديل محتوى ملف GitHub
     if st.get("awaiting") == "edit_content":
         return await _do_edit_content(event, event.raw_text)
 
+    # 2) استقبال كلمة السر إذا كان هناك مهمة "processing" تنتظر
+    active_processing = [t for t in info.tasks if t.get("user_id") == uid and t.get("status") == "processing"]
+    if active_processing and not st.get("awaiting"):
+        st["pending_password"] = event.raw_text.strip()
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        await event.reply("🔑 تم استلام كلمة السر. جاري إدخالها...")
+        return
+
+    # 3) انتظارات الأدمن
     awaiting = st.get("awaiting")
     if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
         txt = event.raw_text.strip()
@@ -1577,6 +1720,7 @@ async def on_text(event):
         except Exception: pass
         return await event.reply(f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
 
+    # 4) رابط SSO
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
@@ -1596,7 +1740,8 @@ async def on_text(event):
     if await info.is_url_used(sso):
         return await event.reply(f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`")
 
-    msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n⏳ البدء...")
+    need_pwd = "🔑" if is_tokenless_sso(sso) else "⚡"
+    msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n{need_pwd} البدء...")
     await info.add_task(u.id, event.chat_id, msg.id, sso)
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.document))
@@ -1698,6 +1843,7 @@ async def cmd_cancel(event):
     st.pop("awaiting", None)
     st.pop("current_file", None)
     st.pop("adm_target", None)
+    st.pop("pending_password", None)
     if await is_admin(event.sender_id):
         await event.reply("أُلغي.", buttons=[[Button.inline("👑 لوحة الأدمن", data=b"adm_menu")]])
     else:
