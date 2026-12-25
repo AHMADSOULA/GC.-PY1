@@ -8,7 +8,8 @@ Cloud Run Auto-Deploy Bot — 6 Steps + No Screenshots + Country + Duration + Us
 - صورة + رسالة عند حدوث خطأ أو رابط مستخدم مسبقاً.
 - عند النجاح: VLESS + مدة الاستغراق + الدولة.
 - منع إعادة استخدام رابط SSO مستخدم.
-- GitHub بأزرار Inline + حفظ حسابات + تعديل برسالة أو ملف.
+- GitHub للأدمن فقط، مع حفظ الحسابات دائماً في قاعدة البيانات.
+- التعرف على وجود خدمة Cloud Run بنفس الاسم وإرسال صورة + رسالة مناسبة.
 """
 
 import asyncio
@@ -109,7 +110,6 @@ VLESS_TEMPLATE = (
     "#%40AHMAD3214"
 )
 
-# خريطة المناطق (region) إلى دول
 REGION_COUNTRY = {
     "us-central1": "الولايات المتحدة (Iowa)",
     "us-east1": "الولايات المتحدة (South Carolina)",
@@ -143,6 +143,7 @@ class GoogleVerifyError(Exception): pass
 class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
 class AlreadyDeployedError(Exception): pass
+class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
@@ -155,7 +156,6 @@ def extract_domain_from_service_url(s: str) -> str:
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
 
 def extract_region_from_host(host: str) -> str:
-    # مثال: ahmed-vip1-824276536635.us-east4.run.app
     m = re.search(r"\.([a-z0-9-]+)\.run\.app", host or "")
     return m.group(1) if m else "غير معروف"
 
@@ -278,7 +278,6 @@ class Database:
             with self._tx() as c:
                 return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
-    # روابط مستخدمة
     async def is_url_used(self, url: str) -> bool:
         async with self._lock:
             with self._tx() as c:
@@ -292,7 +291,6 @@ class Database:
                     (url, project_id, datetime.utcnow().isoformat(), deploy_url)
                 )
 
-    # GitHub
     async def add_github_account(self, uid, login, token):
         async with self._lock:
             with self._tx() as c:
@@ -494,7 +492,7 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (بدون صور إلا عند الخطأ)
+# FLOW CONTEXT
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -508,7 +506,6 @@ class FlowContext:
             raise TaskCancelledError("تم إلغاء العملية.")
 
     async def update_status(self, text: str, buttons=None):
-        """تحديث النص فقط بدون صور"""
         await self.check_cancel()
         if not self.msg_id: return
         if buttons is None:
@@ -519,7 +516,6 @@ class FlowContext:
             pass
 
     async def send_error_photo(self, text: str, buttons=None):
-        """يرسل صورة مع رسالة عند الخطأ"""
         try:
             path = os.path.join(Config.SCREENSHOT_DIR, f"err_{self.task_id}_{int(time.time())}.png")
             await self.page.screenshot(path=path, full_page=False)
@@ -556,7 +552,7 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO (سريعة)
+# 6 خطوات SSO
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -642,17 +638,32 @@ async def step4_create_service(flow: FlowContext):
     await flow.page.wait_for_timeout(7000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
+    # ✅ كشف وجود خدمة بنفس الاسم مسبقاً
+    try:
+        body_text = (await flow.page.content()).lower()
+        if "already exists" in body_text or "service already exists" in body_text or "الخدمة موجودة بالفعل" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+    except ServiceExistsError:
+        raise
+    except Exception:
+        pass
+
     try:
         label = flow.page.get_by_text("Container Image URL").first
-        await label.click()
+        await label.click(timeout=15000)
         await flow.page.wait_for_timeout(500)
         await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=35)
+    except PlaywrightTimeoutError:
+        # نحاول مرة أخرى لكن نتحقق إن كانت الخدمة موجودة
+        body_text = (await flow.page.content()).lower()
+        if "already exists" in body_text or "service already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+        raise Exception("فشل الوصول إلى حقل Container Image URL. قد تكون الخدمة موجودة مسبقاً أو تغيّرت واجهة Google.")
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
     await flow.page.wait_for_timeout(5000)
 
-    # محاولة اختيار Instance-based (اختياري)
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
         if await radio.is_visible(timeout=3000):
@@ -680,7 +691,21 @@ async def step4_create_service(flow: FlowContext):
     try:
         await flow.page.get_by_role("button", name="Create").click(force=True)
     except Exception as e:
+        body_text = (await flow.page.content()).lower()
+        if "already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
         raise Exception(f"فشل الضغط على Create: {e}")
+
+    # ✅ بعد الضغط على Create، أحياناً تظهر رسالة "service already exists"
+    await flow.page.wait_for_timeout(3000)
+    try:
+        body_text = (await flow.page.content()).lower()
+        if "already exists" in body_text or "service already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+    except ServiceExistsError:
+        raise
+    except Exception:
+        pass
 
 async def step5_wait_deploy(flow: FlowContext) -> str:
     await flow.update_status(f"⏳ **[5/6] انتظار النشر...**\n📦 `{flow.project_id}`")
@@ -726,20 +751,14 @@ async def process_task(task: Dict[str, Any]):
         await db.update_task(tid, status="failed", error="no_project_id")
         return
 
-    # ✅ فحص إذا الرابط مستخدم من قبل
     if await db.is_url_used(sso_url):
         await client.edit_message(chat_id, msg_id, "⚠️ هذا الرابط مستخدم من قبل!")
-        try:
-            path = os.path.join(Config.SCREENSHOT_DIR, f"used_{tid}.png")
-            # صورة وهمية بسيطة أو نرسل رسالة فقط
-            await client.send_message(
-                chat_id,
-                f"🚫 **الرابط مستخدم من قبل!**\n\n"
-                f"📦 `{project}`\n\n"
-                f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
-            )
-        except Exception:
-            pass
+        await client.send_message(
+            chat_id,
+            f"🚫 **الرابط مستخدم من قبل!**\n\n"
+            f"📦 `{project}`\n\n"
+            f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
+        )
         await db.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
         return
 
@@ -774,16 +793,23 @@ async def process_task(task: Dict[str, Any]):
             host = extract_domain_from_service_url(deploy_url)
             duration = time.time() - start_time
 
-            # حفظ الرابط كمستخدم
             await db.mark_url_used(sso_url, project, deploy_url)
-
-            # إرسال النتيجة
             await send_result(chat_id, host, duration)
             await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
 
     except TaskCancelledError:
         logger.info(f"Task #{tid} cancelled.")
         if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
+    except ServiceExistsError as see:
+        logger.warning(f"Task #{tid} service exists: {see}")
+        if flow:
+            await flow.send_error_photo(
+                f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
+                f"📦 المشروع: `{project}`\n"
+                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع، لا يمكن إنشاء خدمة مكررة.\n\n"
+                f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر."
+            )
+        await db.update_task(tid, status="failed", error="service_exists", finished_at=datetime.utcnow().isoformat())
     except PageMismatchError as pme:
         logger.warning(f"Task #{tid} mismatch: {pme}")
         if flow: await flow.send_error_photo(f"🚫 **صفحة غير متوقعة:**\n{str(pme)[:300]}")
@@ -794,9 +820,6 @@ async def process_task(task: Dict[str, Any]):
     except AccountError as ae:
         if flow: await flow.send_error_photo(f"🚫 **فشل الدخول:**\n{str(ae)}")
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
-    except AlreadyDeployedError as ade:
-        if flow: await flow.send_error_photo(f"🚫 **الرابط مستخدم من قبل:**\n{str(ade)}")
-        await db.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
         if flow: await flow.send_error_photo(f"❌ **فشل:**\n`{str(e)[:400]}`")
@@ -819,7 +842,19 @@ async def worker():
         except Exception: await asyncio.sleep(3)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB UI
+# ADMIN CHECK
+# ═══════════════════════════════════════════════════════════════════════════
+async def is_admin(uid: int) -> bool:
+    if Config.ADMIN_IDS:
+        return uid in Config.ADMIN_IDS
+    # إذا لم يُضبط ADMIN_IDS: أول مستخدم أرسل /start يصبح أدمن
+    async with db._lock:
+        with db._tx() as c:
+            row = c.execute("SELECT user_id FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
+            return row is not None and row["user_id"] == uid
+
+# ═══════════════════════════════════════════════════════════════════════════
+# GITHUB UI (للأدمن فقط)
 # ═══════════════════════════════════════════════════════════════════════════
 _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
@@ -833,9 +868,14 @@ async def render_github_home(event_or_uid, edit: bool = True):
     else:
         uid = chat_id = event_or_uid
 
+    if not await is_admin(uid):
+        if hasattr(event_or_uid, "answer"):
+            return await event_or_uid.answer("هذه الخدمة للمشرف فقط.", alert=True)
+        return await client.send_message(chat_id, "🚫 هذه الخدمة للمشرف فقط.")
+
     acc = await db.get_active_github(uid)
     accounts = await db.list_github_accounts(uid)
-    lines = ["📂 **لوحة GitHub**\n"]
+    lines = ["📂 **لوحة GitHub (أدمن)**\n"]
     if acc:
         lines.append(f"👤 النشط: `{acc['github_login']}`")
         lines.append(f"🔢 الحسابات: {len(accounts)}\n")
@@ -863,12 +903,16 @@ async def cb_gh_menu(event):
 
 @client.on(events.CallbackQuery(data=b"gh_link"))
 async def cb_gh_link(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     await event.answer("جاري...")
     await event.edit("⏳ جاري طلب رمز الربط...")
     await github_device_flow_start(event.chat_id, event.message_id)
 
 @client.on(events.CallbackQuery(data=b"gh_switch"))
 async def cb_gh_switch(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     accounts = await db.list_github_accounts(uid)
     if not accounts: return await event.answer("لا حسابات.", alert=True)
@@ -878,12 +922,16 @@ async def cb_gh_switch(event):
 
 @client.on(events.CallbackQuery(pattern=r"^gh_use_(\d+)$"))
 async def cb_gh_use(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     await db.set_active_github(event.sender_id, int(event.pattern_match.group(1)))
     await event.answer("تم ✅")
     await render_github_home(event, edit=True)
 
 @client.on(events.CallbackQuery(data=b"gh_unlink_active"))
 async def cb_gh_unlink_active(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     acc = await db.get_active_github(uid)
     if not acc: return await event.answer("لا حساب نشط.", alert=True)
@@ -893,6 +941,8 @@ async def cb_gh_unlink_active(event):
 
 @client.on(events.CallbackQuery(data=b"gh_repos"))
 async def cb_gh_repos(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     acc = await _require_active(uid)
     if not acc: return await event.answer("اربط حساباً.", alert=True)
@@ -921,11 +971,15 @@ async def _render_repos_page(event):
 
 @client.on(events.CallbackQuery(data=b"gh_repos_more"))
 async def cb_gh_repos_more(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     _state(event.sender_id)["repos_offset"] = _state(event.sender_id).get("repos_offset", 0) + 25
     await _render_repos_page(event)
 
 @client.on(events.CallbackQuery(pattern=r"^gh_repo_(\d+)$"))
 async def cb_gh_repo(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     idx = int(event.pattern_match.group(1))
     repos = _state(uid).get("repos", [])
@@ -936,6 +990,8 @@ async def cb_gh_repo(event):
 
 async def show_contents(event, repo_full, path, edit=True):
     uid = event.sender_id
+    if not await is_admin(uid):
+        return await event.answer("للمشرف فقط.", alert=True)
     acc = await _require_active(uid)
     if not acc: return await event.answer("اربط حساباً.", alert=True)
     gh = GitHubClient(acc["access_token"])
@@ -966,6 +1022,8 @@ async def show_contents(event, repo_full, path, edit=True):
 
 @client.on(events.CallbackQuery(data=b"gh_up"))
 async def cb_gh_up(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     path = _state(uid).get("path", "")
     repo = _state(uid).get("repo")
@@ -976,6 +1034,8 @@ async def cb_gh_up(event):
 
 @client.on(events.CallbackQuery(pattern=r"^gh_dir_(\d+)$"))
 async def cb_gh_dir(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     idx = int(event.pattern_match.group(1))
     items = _state(uid).get("current_items", [])
@@ -988,6 +1048,8 @@ async def cb_gh_dir(event):
 
 @client.on(events.CallbackQuery(pattern=r"^gh_file_(\d+)$"))
 async def cb_gh_file(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     idx = int(event.pattern_match.group(1))
     items = _state(uid).get("current_items", [])
@@ -1014,6 +1076,8 @@ async def cb_gh_file(event):
 
 @client.on(events.CallbackQuery(data=b"gh_back_to_dir"))
 async def cb_gh_back_to_dir(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     repo = _state(uid).get("repo")
     path = _state(uid).get("path", "")
@@ -1021,6 +1085,8 @@ async def cb_gh_back_to_dir(event):
 
 @client.on(events.CallbackQuery(data=b"gh_edit"))
 async def cb_gh_edit(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     cf = _state(uid).get("current_file")
     if not cf: return await event.answer("لا ملف.", alert=True)
@@ -1043,6 +1109,8 @@ async def cb_gh_cancel_await(event):
 
 @client.on(events.CallbackQuery(data=b"gh_delete"))
 async def cb_gh_delete(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     cf = _state(uid).get("current_file")
     if not cf: return await event.answer("لا ملف.", alert=True)
@@ -1051,6 +1119,8 @@ async def cb_gh_delete(event):
 
 @client.on(events.CallbackQuery(data=b"gh_confirm_delete"))
 async def cb_gh_confirm_delete(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
     cf = _state(uid).pop("current_file", None)
     if not cf: return await event.answer("لا ملف.", alert=True)
@@ -1067,6 +1137,8 @@ async def cb_gh_confirm_delete(event):
 # ═══════════════════════════════════════════════════════════════════════════
 async def _do_edit_content(event, content: str):
     uid = event.sender_id
+    if not await is_admin(uid):
+        return await event.reply("🚫 للمشرف فقط.")
     st = _state(uid)
     cf = st.pop("current_file", None)
     st.pop("awaiting", None)
@@ -1110,7 +1182,6 @@ async def on_text(event):
     if await db.is_blocked(u.id): return await event.reply("🚫 محظور.")
     if await db.has_active_task(u.id): return await event.reply("⏳ مهمة قيد المعالجة.")
 
-    # فحص رابط مستخدم
     if await db.is_url_used(sso):
         await event.reply(
             f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`\n\n"
@@ -1124,15 +1195,14 @@ async def on_text(event):
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.document))
 async def on_file(event):
     uid = event.sender_id
+    if not await is_admin(uid):
+        return  # غير الأدمن: تجاهل الملفات
     st = _state(uid)
-
     if st.get("awaiting") != "edit_content":
         return
-
     cf = st.get("current_file")
     if not cf:
         return await event.reply("❌ لا يوجد ملف هدف محدد.")
-
     file_size = event.document.size if event.document else 0
     if file_size > 1024 * 1024:
         st.pop("awaiting", None)
@@ -1140,13 +1210,11 @@ async def on_file(event):
         return await event.reply(
             f"❌ الملف كبير جداً ({file_size // 1024} KB).\nحد Contents API هو 1MB."
         )
-
     try:
         raw = await event.download_media(bytes)
         content = raw.decode("utf-8", errors="replace")
     except Exception as e:
         return await event.reply(f"❌ فشل تحميل الملف: {e}")
-
     await event.reply(f"📥 استُلم الملف ({len(content)} حرف). جاري الرفع...")
     await _do_edit_content(event, content)
 
@@ -1157,16 +1225,24 @@ async def on_file(event):
 async def cmd_start(event):
     u = await event.get_sender()
     await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+
+    buttons = []
+    if await is_admin(u.id):
+        buttons = [[Button.inline("📂 لوحة GitHub (أدمن)", data=b"gh_menu")]]
+
     await event.respond(
-        f"👋 أهلاً {u.first_name or 'صديقي'}!\nأرسل رابط SSO أو افتح لوحة GitHub.",
-        buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]],
+        f"👋 أهلاً {u.first_name or 'صديقي'}!\nأرسل رابط SSO للنشر التلقائي.",
+        buttons=buttons if buttons else None,
     )
 
 @client.on(events.NewMessage(pattern=r"^/cancel$"))
 async def cmd_cancel(event):
     st = _state(event.sender_id)
     st.pop("awaiting", None); st.pop("current_file", None)
-    await event.reply("أُلغي.", buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]])
+    if await is_admin(event.sender_id):
+        await event.reply("أُلغي.", buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]])
+    else:
+        await event.reply("أُلغي.")
 
 @client.on(events.CallbackQuery(pattern=r"^cancel_(\d+)$"))
 async def on_cancel_button(event):
@@ -1184,6 +1260,7 @@ async def main():
     start_health_server()
     await client.start(bot_token=Config.BOT_TOKEN)
     logger.info("✅ Bot online")
+    logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
     workers = [asyncio.create_task(worker())]
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
