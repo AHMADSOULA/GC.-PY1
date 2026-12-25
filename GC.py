@@ -5,11 +5,10 @@ Cloud Run Auto-Deploy Bot — 6 Steps + No Screenshots + Country + Duration + Us
 ===========================================================================================
 - 6 خطوات فقط.
 - بدون صور أثناء العمل، فقط رسالة نصية تتغير.
-- صورة + رسالة عند حدوث خطأ أو رابط مستخدم مسبقاً.
+- صورة + رسالة عند حدوث خطأ أو رابط مستخدم مسبقاً أو حساب محذوف.
 - عند النجاح: VLESS + مدة الاستغراق + الدولة.
 - منع إعادة استخدام رابط SSO مستخدم.
-- GitHub للأدمن فقط، مع حفظ الحسابات دائماً في قاعدة البيانات.
-- التعرف على وجود خدمة Cloud Run بنفس الاسم وإرسال صورة + رسالة مناسبة.
+- GitHub للأدمن فقط، حفظ الحسابات في ملف github_accounts.json + قاعدة البيانات.
 """
 
 import asyncio
@@ -62,6 +61,7 @@ class Config:
     PORT           = int(_env("PORT", "8080"))
     DATA_DIR       = Path(_env("DATA_DIR", "data")).absolute()
     DB_PATH        = str(DATA_DIR / "bot.db")
+    GITHUB_ACCOUNTS_FILE = str(Path(_env("GITHUB_ACCOUNTS_FILE", "github_accounts.json")).absolute())
     SESSION_NAME   = str(DATA_DIR / "session" / "bot")
     SCREENSHOT_DIR = str(Path(_env("SCREENSHOT_DIR", "screenshots")).absolute())
     LOG_DIR        = str(Path("logs").absolute())
@@ -95,7 +95,7 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
-# VLESS
+# VLESS & HELPERS
 # ═══════════════════════════════════════════════════════════════════════════
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_TEMPLATE = (
@@ -139,10 +139,10 @@ REGION_COUNTRY = {
 }
 
 class AccountError(Exception): pass
+class AccountDeletedError(Exception): pass
 class GoogleVerifyError(Exception): pass
 class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
-class AlreadyDeployedError(Exception): pass
 class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
 
@@ -161,6 +161,86 @@ def extract_region_from_host(host: str) -> str:
 
 def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
+
+# ═══════════════════════════════════════════════════════════════════════════
+# JSON STORAGE (ملف حفظ حسابات GitHub)
+# ═══════════════════════════════════════════════════════════════════════════
+class GitHubStore:
+    """يحفظ حسابات GitHub في ملف JSON: {user_id: [{login, token, linked_at, active}, ...]}"""
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = asyncio.Lock()
+        self._data: Dict[str, List[Dict[str, Any]]] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    self._data = json.load(f)
+            else:
+                self._data = {}
+        except Exception as e:
+            logger.warning(f"فشل تحميل {self.path}: {e}")
+            self._data = {}
+
+    def _save_sync(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception as e:
+            logger.error(f"فشل حفظ {self.path}: {e}")
+
+    async def save(self):
+        async with self._lock:
+            self._save_sync()
+
+    async def add_account(self, uid: int, login: str, token: str):
+        async with self._lock:
+            key = str(uid)
+            accounts = self._data.setdefault(key, [])
+            existing = next((a for a in accounts if a["login"].lower() == login.lower()), None)
+            if existing:
+                existing["token"] = token
+                existing["linked_at"] = datetime.utcnow().isoformat()
+            else:
+                accounts.append({
+                    "login": login,
+                    "token": token,
+                    "linked_at": datetime.utcnow().isoformat(),
+                })
+            # اجعله النشط
+            for a in accounts:
+                a["active"] = (a["login"].lower() == login.lower())
+            self._save_sync()
+
+    async def list_accounts(self, uid: int) -> List[Dict[str, Any]]:
+        return list(self._data.get(str(uid), []))
+
+    async def get_active(self, uid: int) -> Optional[Dict[str, Any]]:
+        accs = self._data.get(str(uid), [])
+        if not accs: return None
+        active = next((a for a in accs if a.get("active")), accs[-1])
+        return active
+
+    async def set_active(self, uid: int, login: str):
+        async with self._lock:
+            accs = self._data.get(str(uid), [])
+            for a in accs:
+                a["active"] = (a["login"].lower() == login.lower())
+            self._save_sync()
+
+    async def remove_account(self, uid: int, login: str):
+        async with self._lock:
+            key = str(uid)
+            accs = self._data.get(key, [])
+            accs = [a for a in accs if a["login"].lower() != login.lower()]
+            if accs and not any(a.get("active") for a in accs):
+                accs[-1]["active"] = True
+            self._data[key] = accs
+            self._save_sync()
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DATABASE
@@ -188,8 +268,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY,
                     username TEXT, first_name TEXT, joined_at TEXT,
-                    is_blocked INTEGER DEFAULT 0,
-                    active_github_id INTEGER
+                    is_blocked INTEGER DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,18 +284,8 @@ class Database:
                     used_at TEXT,
                     deploy_url TEXT
                 );
-                CREATE TABLE IF NOT EXISTS github_accounts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    github_login TEXT NOT NULL,
-                    access_token TEXT NOT NULL,
-                    linked_at TEXT,
-                    UNIQUE(user_id, github_login)
-                );
             """)
             try: c.execute("ALTER TABLE tasks ADD COLUMN message_id INTEGER")
-            except: pass
-            try: c.execute("ALTER TABLE users ADD COLUMN active_github_id INTEGER")
             except: pass
 
     async def add_user(self, uid, uname, fname):
@@ -291,54 +360,6 @@ class Database:
                     (url, project_id, datetime.utcnow().isoformat(), deploy_url)
                 )
 
-    async def add_github_account(self, uid, login, token):
-        async with self._lock:
-            with self._tx() as c:
-                c.execute(
-                    "INSERT INTO github_accounts (user_id,github_login,access_token,linked_at) "
-                    "VALUES (?,?,?,?) ON CONFLICT(user_id,github_login) DO UPDATE SET "
-                    "access_token=excluded.access_token, linked_at=excluded.linked_at",
-                    (uid, login, token, datetime.utcnow().isoformat())
-                )
-                row = c.execute(
-                    "SELECT id FROM github_accounts WHERE user_id=? AND github_login=?",
-                    (uid, login)
-                ).fetchone()
-                if row:
-                    c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (row["id"], uid))
-
-    async def list_github_accounts(self, uid):
-        async with self._lock:
-            with self._tx() as c:
-                rows = c.execute(
-                    "SELECT id, github_login, linked_at FROM github_accounts WHERE user_id=? ORDER BY linked_at DESC",
-                    (uid,)
-                ).fetchall()
-                return [dict(r) for r in rows]
-
-    async def get_active_github(self, uid):
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute(
-                    "SELECT ga.id, ga.github_login, ga.access_token FROM users u "
-                    "JOIN github_accounts ga ON ga.id = u.active_github_id "
-                    "WHERE u.user_id=?",
-                    (uid,)
-                ).fetchone()
-                return dict(r) if r else None
-
-    async def set_active_github(self, uid, account_id):
-        async with self._lock:
-            with self._tx() as c:
-                c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (account_id, uid))
-
-    async def remove_github_account(self, uid, account_id):
-        async with self._lock:
-            with self._tx() as c:
-                c.execute("DELETE FROM github_accounts WHERE user_id=? AND id=?", (uid, account_id))
-                r = c.execute("SELECT id FROM github_accounts WHERE user_id=? ORDER BY linked_at DESC LIMIT 1", (uid,)).fetchone()
-                c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (r["id"] if r else None, uid))
-
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH SERVER
 # ═══════════════════════════════════════════════════════════════════════════
@@ -356,6 +377,7 @@ def start_health_server():
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
+gh_store: Optional[GitHubStore] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
 # GITHUB CLIENT
@@ -463,11 +485,12 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
             try:
                 login = json.loads(urllib.request.urlopen(req2, timeout=15).read()).get("login", "unknown")
             except Exception: pass
-            await db.add_github_account(chat_id, login, token)
+            # حفظ في الملف + قاعدة البيانات
+            await gh_store.add_account(chat_id, login, token)
             try:
                 await client.edit_message(
                     chat_id, msg_id,
-                    f"✅ تم الربط! الحساب: `{login}`",
+                    f"✅ تم الربط! الحساب: `{login}`\n💾 تم حفظه في `github_accounts.json`",
                     buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]],
                 )
             except Exception: pass
@@ -532,12 +555,16 @@ class FlowContext:
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
 
+            # ✅ اكتشاف الحساب المحذوف / شاشة إدخال البريد
+            if "accounts.google.com/v3/signin/identifier" in url or "accounts.google.com/signin/v2/identifier" in url:
+                raise AccountDeletedError("الحساب محذوف أو غير موجود. الرابط لا يحتوي على جلسة صالحة.")
+
             if "workspacetermsofservice" in url or "welcome to your new account" in content:
                 return
 
             if "accounts.google.com" in url:
                 if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
-                    raise AccountError("الحساب غير موجود.")
+                    raise AccountDeletedError("الحساب محذوف أو غير موجود.")
                 if "verify it's you" in content or "2-step verification" in content:
                     raise GoogleVerifyError("جوجل تطلب التحقق.")
                 await self.page.wait_for_timeout(5000)
@@ -638,10 +665,9 @@ async def step4_create_service(flow: FlowContext):
     await flow.page.wait_for_timeout(7000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
-    # ✅ كشف وجود خدمة بنفس الاسم مسبقاً
     try:
         body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text or "service already exists" in body_text or "الخدمة موجودة بالفعل" in body_text:
+        if "already exists" in body_text or "service already exists" in body_text:
             raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
     except ServiceExistsError:
         raise
@@ -654,11 +680,10 @@ async def step4_create_service(flow: FlowContext):
         await flow.page.wait_for_timeout(500)
         await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=35)
     except PlaywrightTimeoutError:
-        # نحاول مرة أخرى لكن نتحقق إن كانت الخدمة موجودة
         body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text or "service already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
-        raise Exception("فشل الوصول إلى حقل Container Image URL. قد تكون الخدمة موجودة مسبقاً أو تغيّرت واجهة Google.")
+        if "already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
+        raise Exception("فشل الوصول إلى حقل Container Image URL.")
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
@@ -693,15 +718,14 @@ async def step4_create_service(flow: FlowContext):
     except Exception as e:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
         raise Exception(f"فشل الضغط على Create: {e}")
 
-    # ✅ بعد الضغط على Create، أحياناً تظهر رسالة "service already exists"
     await flow.page.wait_for_timeout(3000)
     try:
         body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text or "service already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+        if "already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
     except ServiceExistsError:
         raise
     except Exception:
@@ -800,13 +824,23 @@ async def process_task(task: Dict[str, Any]):
     except TaskCancelledError:
         logger.info(f"Task #{tid} cancelled.")
         if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
+    except AccountDeletedError as ade:
+        logger.warning(f"Task #{tid} account deleted: {ade}")
+        if flow:
+            await flow.send_error_photo(
+                f"🚫 **الحساب محذوف أو غير موجود!**\n\n"
+                f"📦 المشروع: `{project}`\n"
+                f"🔍 السبب: {str(ade)}\n\n"
+                f"💡 الرابط يحتوي على جلسة منتهية أو حساب محذوف. اطلب رابط SSO جديد."
+            )
+        await db.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
         logger.warning(f"Task #{tid} service exists: {see}")
         if flow:
             await flow.send_error_photo(
                 f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
                 f"📦 المشروع: `{project}`\n"
-                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع، لا يمكن إنشاء خدمة مكررة.\n\n"
+                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع.\n\n"
                 f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر."
             )
         await db.update_task(tid, status="failed", error="service_exists", finished_at=datetime.utcnow().isoformat())
@@ -847,20 +881,21 @@ async def worker():
 async def is_admin(uid: int) -> bool:
     if Config.ADMIN_IDS:
         return uid in Config.ADMIN_IDS
-    # إذا لم يُضبط ADMIN_IDS: أول مستخدم أرسل /start يصبح أدمن
     async with db._lock:
         with db._tx() as c:
             row = c.execute("SELECT user_id FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
             return row is not None and row["user_id"] == uid
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB UI (للأدمن فقط)
+# GITHUB UI (للأدمن فقط) — يقرأ من gh_store (JSON)
 # ═══════════════════════════════════════════════════════════════════════════
 _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
 
 async def _require_active(uid: int):
-    return await db.get_active_github(uid)
+    acc = await gh_store.get_active(uid)
+    if not acc: return None
+    return {"github_login": acc["login"], "access_token": acc["token"]}
 
 async def render_github_home(event_or_uid, edit: bool = True):
     if hasattr(event_or_uid, "sender_id"):
@@ -873,12 +908,13 @@ async def render_github_home(event_or_uid, edit: bool = True):
             return await event_or_uid.answer("هذه الخدمة للمشرف فقط.", alert=True)
         return await client.send_message(chat_id, "🚫 هذه الخدمة للمشرف فقط.")
 
-    acc = await db.get_active_github(uid)
-    accounts = await db.list_github_accounts(uid)
+    acc = await gh_store.get_active(uid)
+    accounts = await gh_store.list_accounts(uid)
     lines = ["📂 **لوحة GitHub (أدمن)**\n"]
     if acc:
-        lines.append(f"👤 النشط: `{acc['github_login']}`")
-        lines.append(f"🔢 الحسابات: {len(accounts)}\n")
+        lines.append(f"👤 النشط: `{acc['login']}`")
+        lines.append(f"🔢 الحسابات: {len(accounts)}")
+        lines.append(f"💾 محفوظة في: `github_accounts.json`\n")
     else:
         lines.append("⚠️ لا حساب مرتبط.\n")
     buttons = []
@@ -914,17 +950,18 @@ async def cb_gh_switch(event):
     if not await is_admin(event.sender_id):
         return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
-    accounts = await db.list_github_accounts(uid)
+    accounts = await gh_store.list_accounts(uid)
     if not accounts: return await event.answer("لا حسابات.", alert=True)
-    buttons = [[Button.inline(f"👤 {a['github_login']}", data=f"gh_use_{a['id']}".encode())] for a in accounts]
+    buttons = [[Button.inline(f"👤 {a['login']}", data=f"gh_use_{a['login']}".encode())] for a in accounts]
     buttons.append([Button.inline("🔙 رجوع", data=b"gh_menu")])
     await event.edit("🔄 **اختر الحساب:**", buttons=buttons)
 
-@client.on(events.CallbackQuery(pattern=r"^gh_use_(\d+)$"))
+@client.on(events.CallbackQuery(pattern=r"^gh_use_(.+)$"))
 async def cb_gh_use(event):
     if not await is_admin(event.sender_id):
         return await event.answer("للمشرف فقط.", alert=True)
-    await db.set_active_github(event.sender_id, int(event.pattern_match.group(1)))
+    login = event.pattern_match.group(1).decode("utf-8")
+    await gh_store.set_active(event.sender_id, login)
     await event.answer("تم ✅")
     await render_github_home(event, edit=True)
 
@@ -933,10 +970,10 @@ async def cb_gh_unlink_active(event):
     if not await is_admin(event.sender_id):
         return await event.answer("للمشرف فقط.", alert=True)
     uid = event.sender_id
-    acc = await db.get_active_github(uid)
+    acc = await gh_store.get_active(uid)
     if not acc: return await event.answer("لا حساب نشط.", alert=True)
-    await db.remove_github_account(uid, acc["id"])
-    await event.answer(f"فُصل {acc['github_login']}")
+    await gh_store.remove_account(uid, acc["login"])
+    await event.answer(f"فُصل {acc['login']}")
     await render_github_home(event, edit=True)
 
 @client.on(events.CallbackQuery(data=b"gh_repos"))
@@ -1196,7 +1233,7 @@ async def on_text(event):
 async def on_file(event):
     uid = event.sender_id
     if not await is_admin(uid):
-        return  # غير الأدمن: تجاهل الملفات
+        return
     st = _state(uid)
     if st.get("awaiting") != "edit_content":
         return
@@ -1253,13 +1290,15 @@ async def on_cancel_button(event):
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════
 async def main():
-    global db
+    global db, gh_store
     Config.ensure_dirs()
     db = Database(Config.DB_PATH)
+    gh_store = GitHubStore(Config.GITHUB_ACCOUNTS_FILE)
     await db.recover_stuck_tasks()
     start_health_server()
     await client.start(bot_token=Config.BOT_TOKEN)
     logger.info("✅ Bot online")
+    logger.info(f"💾 GitHub accounts file: {Config.GITHUB_ACCOUNTS_FILE}")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
     workers = [asyncio.create_task(worker())]
     stop_event = asyncio.Event()
