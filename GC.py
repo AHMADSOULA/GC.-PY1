@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — 6 Steps + No Screenshots + Country + Duration + Used URL Block
-===========================================================================================
-- 6 خطوات فقط.
-- بدون صور أثناء العمل، فقط رسالة نصية تتغير.
-- صورة + رسالة عند حدوث خطأ أو رابط مستخدم مسبقاً.
-- عند النجاح: VLESS + مدة الاستغراق + الدولة.
-- منع إعادة استخدام رابط SSO مستخدم.
-- GitHub بأزرار Inline + حفظ حسابات + تعديل برسالة أو ملف.
+Cloud Run Auto-Deploy Bot + GitHub Full Inline UI (Multi-Account + File Upload)
+===============================================================================
+- إصلاح شاشة Workspace Terms of Service (accounts.google.com/v3/signin/speedbump).
+- منطق Cloud Run محفوظ مع مرونة أكبر في الخطوة الأولى.
+- GitHub: أزرار Inline، حفظ عدة حسابات، تبديل بينها.
+- تعديل الملفات: رسالة نصية أو ملف (Document).
 """
 
 import asyncio
@@ -37,6 +35,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 from telethon import TelegramClient, events, Button
+from telethon.tl.types import DocumentAttributeFilename
 from playwright.async_api import (
     async_playwright,
     TimeoutError as PlaywrightTimeoutError,
@@ -66,6 +65,8 @@ class Config:
     LOG_DIR        = str(Path("logs").absolute())
 
     HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
+    MAX_RETRIES  = 1
+    WORKER_COUNT = 1
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     GITHUB_CLIENT_ID = _env("GITHUB_CLIENT_ID", "")
@@ -94,55 +95,18 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
-# VLESS
+# TEMPLATES
 # ═══════════════════════════════════════════════════════════════════════════
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
-VLESS_TEMPLATE = (
-    "vless://{uuid}@google.com:443"
-    "?security=tls"
-    "&sni=youtubei.googleapis.com"
-    "&allowInsecure=0"
-    "&type=ws"
-    "&host={host}"
-    "&path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214"
-    "&encryption=none"
-    "#%40AHMAD3214"
-)
-
-# خريطة المناطق (region) إلى دول
-REGION_COUNTRY = {
-    "us-central1": "الولايات المتحدة (Iowa)",
-    "us-east1": "الولايات المتحدة (South Carolina)",
-    "us-east4": "الولايات المتحدة (Virginia)",
-    "us-west1": "الولايات المتحدة (Oregon)",
-    "us-west2": "الولايات المتحدة (Los Angeles)",
-    "us-west3": "الولايات المتحدة (Salt Lake City)",
-    "us-west4": "الولايات المتحدة (Las Vegas)",
-    "europe-west1": "بلجيكا",
-    "europe-west2": "المملكة المتحدة (London)",
-    "europe-west3": "ألمانيا (Frankfurt)",
-    "europe-west4": "هولندا",
-    "europe-west6": "سويسرا",
-    "europe-central2": "بولندا",
-    "asia-east1": "تايوان",
-    "asia-east2": "هونغ كونغ",
-    "asia-northeast1": "اليابان (Tokyo)",
-    "asia-northeast2": "اليابان (Osaka)",
-    "asia-northeast3": "كوريا الجنوبية",
-    "asia-south1": "الهند (Mumbai)",
-    "asia-southeast1": "سنغافورة",
-    "asia-southeast2": "إندونيسيا",
-    "australia-southeast1": "أستراليا (Sydney)",
-    "me-central1": "قطر",
-    "me-west1": "إسرائيل",
-    "africa-south1": "جنوب أفريقيا",
-}
+VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
+VLESS_TEMPLATE = f"vless://{VLESS_UUID}@google.com:443?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none&host={{domain}}&type=ws&sni={{domain}}#%40AHMAD3214"
+JSON_TEMPLATE = r'''{"dns":{"fallbackStrategy":"disabledIfAnyMatch","hosts":{},"servers":[{"address":"tcp://8.8.8.8","fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],"queryStrategy":"UseIPv4"}]},"inbounds":[{"listen":"0.0.0.0","port":"1080","protocol":"dokodemo-door","settings":{"network":"tcp,udp","followRedirect":true},"tag":"tun-inbound"},{"listen":"127.0.0.1","port":"10808","protocol":"socks","settings":{"auth":"noauth","udp":true},"tag":"socks-inbound"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","proxySettings":{"tag":"AhMed","transportLayer":true},"settings":{"vnext":[{"address":"yt3.ggpht.com","port":443,"users":[{"encryption":"none","flow":"","id":"''' + VLESS_UUID + r'''","level":8}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"allowInsecure":true,"serverName":"yt3.ggpht.com"},"wsSettings":{"headers":{"Host":"__DOMAIN__"},"path":"''' + VLESS_WS_PATH + r'''"}},"tag":"VLESS"},{"domainStrategy":"AsIs","protocol":"http","settings":{"servers":[{"address":"57.144.120.4","port":8080}],"headers":{"Host":"yt3.ggpht.com:443","Proxy-Connection":"keep-alive","User-Agent":"FBAV/0.0","X-iorg-bsid":"@AM2_D3"}},"tag":"@AM2_D3"},{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],"policy":{"levels":{"8":{"connIdle":300,"downlinkOnly":1,"handshake":4,"uplinkOnly":1}}},"routing":{"domainStrategy":"AsIs","rules":[{"outboundTag":"direct","protocol":["dns"],"type":"field"},{"inboundTag":["tun-inbound","socks-inbound"],"outboundTag":"VLESS","type":"field"}]}}'''
+DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZiiDYp9iz2YrYpyDZiCDYp9ir2YrYsSAiLCJ2bGVzc1R1bm5lbENvbmZpZyI6eyJ2MnJheUNvbmZpZyI6eyJob3N0IjoiYWx0MTMueXQzLmdncGh0LmNvbSIsInBvcnQiOjQ0MywidXVpZCI6ImFhYWExMTExLWJiYmItNGNjYy04ZGRkLWVlZWVmZmZmMDAwMCIsInNlcnZlck5hbWVJbmRpY2F0aW9uIjoiYWx0MTMueXQzLmdncGh0LmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTQxNDAwODYxMjEyMy5ldXJvcGUtd2VzdDEucnVuLmFwcCJ9LCJpbmplY3RDb25maWciOnsiZW5hYmxlZCI6dHJ1ZSwibW9kZSI6IlBST1hZIiwicHJveHlIb3N0IjoiMTU3LjI0MC45LjM5IiwicGF5bG9hZCI6IkNPTk5FQ1QgW2hvc3RdOltwb3J0XSBIVFRQLzEuMVtjcmxmXXgtY29ubmVjdGVkLXRvOiAzNC4xNDMuNzIuMltjcmxmXXByb3h5LWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl1jb25uZWN0aW9uOiBrZWVwLWFsaXZlW2NybGZddXNlci1hZ2VudDogRkJBVi8wLjAgW2NybGZdeC1pb3JnLWJzaWQ6IEBBTTJfRDNbY3JsZl1bY3JsZl0ifX19"
 
 class AccountError(Exception): pass
 class GoogleVerifyError(Exception): pass
 class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
-class AlreadyDeployedError(Exception): pass
 class GitHubError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
@@ -154,13 +118,29 @@ def extract_domain_from_service_url(s: str) -> str:
     if s.startswith(("http://", "https://")): return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
 
-def extract_region_from_host(host: str) -> str:
-    # مثال: ahmed-vip1-824276536635.us-east4.run.app
-    m = re.search(r"\.([a-z0-9-]+)\.run\.app", host or "")
-    return m.group(1) if m else "غير معروف"
+def sanitize_filename(s: str) -> str:
+    return re.sub(r"[^a-z0-9.\-]+", "_", s.lower()).strip("_") or "config"
 
-def country_from_region(region: str) -> str:
-    return REGION_COUNTRY.get(region, region or "غير معروف")
+def _b64_pad(s: str) -> str: return s + "=" * ((4 - len(s) % 4) % 4) if s else s
+
+def darktunnel_decode(uri: str) -> dict:
+    b64 = _b64_pad(uri.split("darktunnel://", 1)[1].strip())
+    return json.loads(base64.b64decode(b64.encode("utf-8")).decode("utf-8"))
+
+def darktunnel_encode(data: dict) -> str:
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
+
+def build_darktunnel_uri_with_host(new_host: str) -> str:
+    data = darktunnel_decode(DARKTUNNEL_BASE_URI)
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if "wsHeaderHost" in cur: cur["wsHeaderHost"] = new_host
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+        elif isinstance(cur, list): stack.extend(v for v in cur if isinstance(v, (dict, list)))
+    return darktunnel_encode(data)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DATABASE
@@ -197,13 +177,6 @@ class Database:
                     sso_url TEXT, status TEXT DEFAULT 'pending',
                     project_id TEXT, deploy_url TEXT, error TEXT,
                     created_at TEXT, started_at TEXT, finished_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS used_urls (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sso_url TEXT UNIQUE,
-                    project_id TEXT,
-                    used_at TEXT,
-                    deploy_url TEXT
                 );
                 CREATE TABLE IF NOT EXISTS github_accounts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -278,21 +251,6 @@ class Database:
             with self._tx() as c:
                 return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
-    # روابط مستخدمة
-    async def is_url_used(self, url: str) -> bool:
-        async with self._lock:
-            with self._tx() as c:
-                return c.execute("SELECT 1 FROM used_urls WHERE sso_url=?", (url,)).fetchone() is not None
-
-    async def mark_url_used(self, url: str, project_id: str, deploy_url: str = ""):
-        async with self._lock:
-            with self._tx() as c:
-                c.execute(
-                    "INSERT OR IGNORE INTO used_urls (sso_url, project_id, used_at, deploy_url) VALUES (?,?,?,?)",
-                    (url, project_id, datetime.utcnow().isoformat(), deploy_url)
-                )
-
-    # GitHub
     async def add_github_account(self, uid, login, token):
         async with self._lock:
             with self._tx() as c:
@@ -358,6 +316,7 @@ def start_health_server():
 Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
+_BOT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
 # GITHUB CLIENT
@@ -494,12 +453,12 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (بدون صور إلا عند الخطأ)
+# FLOW CONTEXT (يتعرف على Workspace Terms)
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
         self.page, self.chat_id, self.project_id = page, chat_id, project_id
-        self.task_id, self.msg_id = task_id, msg_id
+        self.task_id, self.msg_id, self.authuser = task_id, msg_id, "0"
         self.last_update = 0
 
     async def check_cancel(self):
@@ -507,35 +466,35 @@ class FlowContext:
         if status == "cancelled":
             raise TaskCancelledError("تم إلغاء العملية.")
 
-    async def update_status(self, text: str, buttons=None):
-        """تحديث النص فقط بدون صور"""
+    async def update_status(self, text: str, take_screenshot: bool = True, buttons=None):
         await self.check_cancel()
         if not self.msg_id: return
         if buttons is None:
             buttons = [[Button.inline("❌ إلغاء", data=f"cancel_{self.task_id}".encode())]]
-        try:
-            await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
-        except Exception:
-            pass
-
-    async def send_error_photo(self, text: str, buttons=None):
-        """يرسل صورة مع رسالة عند الخطأ"""
-        try:
-            path = os.path.join(Config.SCREENSHOT_DIR, f"err_{self.task_id}_{int(time.time())}.png")
-            await self.page.screenshot(path=path, full_page=False)
-            await client.send_message(self.chat_id, text, file=path, buttons=buttons)
-            os.remove(path)
-        except Exception:
+        now = time.time()
+        if now - self.last_update < 2:
+            await asyncio.sleep(2 - (now - self.last_update))
+        if take_screenshot:
+            fname = f"status_{self.task_id}_{int(time.time())}.png"
+            path = os.path.join(Config.SCREENSHOT_DIR, fname)
             try:
-                await client.send_message(self.chat_id, text, buttons=buttons)
+                await self.page.screenshot(path=path, full_page=True)
+                await client.edit_message(self.chat_id, self.msg_id, text, file=path, buttons=buttons)
+                os.remove(path)
             except Exception:
-                pass
+                try: await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
+                except: pass
+        else:
+            try: await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
+            except: pass
+        self.last_update = time.time()
 
     async def verify_page(self, expected_keywords: list, step_name: str):
-        for attempt in range(3):
+        for attempt in range(4):
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
 
+            # ✅ صفحة شروط Workspace → ليست خطأ
             if "workspacetermsofservice" in url or "welcome to your new account" in content:
                 return
 
@@ -544,22 +503,24 @@ class FlowContext:
                     raise AccountError("الحساب غير موجود.")
                 if "verify it's you" in content or "2-step verification" in content:
                     raise GoogleVerifyError("جوجل تطلب التحقق.")
-                await self.page.wait_for_timeout(5000)
+                await self.page.wait_for_timeout(10000)
                 continue
 
             if any(k in url or k in content for k in expected_keywords):
                 return
 
             logger.info(f"verify_page({step_name}) attempt {attempt+1}: URL={self.page.url}")
-            await self.page.wait_for_timeout(5000)
+            await self.page.wait_for_timeout(8000)
 
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO (سريعة)
+# SSO STEPS (مع معالجة Workspace Terms)
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
+    """يضغط على 'I understand' في صفحة Workspace Terms (داخل أي إطار)"""
     for frame in flow.page.frames:
+        # جرّب عدة طرق للعثور على الزر
         for selector in [
             "text=I understand",
             "button:has-text('I understand')",
@@ -575,176 +536,142 @@ async def _accept_workspace_terms(flow: FlowContext) -> bool:
                 continue
     return False
 
-async def step1_open_and_welcome(flow: FlowContext):
-    await flow.update_status("⏳ **[1/6] فتح الرابط وتجاوز الترحيب...**")
-    await flow.page.wait_for_timeout(1500)
+async def step1_welcome_screen(flow: FlowContext):
+    await flow.update_status("⏳ **[1/9] فتح الرابط...**")
+    await flow.page.wait_for_timeout(2000)
     await flow.verify_page(["cloudskillsboost", "console.cloud.google.com", "qwiklabs"], "الترحيب")
 
+    # ✅ إذا كنا في صفحة Workspace Terms
     url = flow.page.url.lower()
     content = (await flow.page.content()).lower()
     if "workspacetermsofservice" in url or "welcome to your new account" in content:
+        await flow.update_status("📜 **[1/9] قبول شروط Workspace...**")
+        await asyncio.sleep(2)
         clicked = await _accept_workspace_terms(flow)
         if not clicked:
-            try: await flow.page.keyboard.press("Enter")
-            except Exception: pass
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
+            # جرّب Enter كخطة بديلة
+            try:
+                await flow.page.keyboard.press("Enter")
+            except Exception:
+                pass
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=30000)
+        await flow.page.wait_for_timeout(3000)
 
+    await flow.update_status("👋 **[2/9] تجاوز الترحيب...**")
     try:
-        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=6000)
+        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=10000)
     except Exception:
         pass
     await flow.page.keyboard.press("Enter")
     try:
         btn = flow.page.locator("text='I understand'")
-        if await btn.is_visible(timeout=2000):
+        if await btn.is_visible(timeout=3000):
             await btn.click()
     except Exception:
         pass
 
-async def step2_accept_tos(flow: FlowContext):
-    await flow.update_status("📜 **[2/6] قبول الشروط...**")
+async def step2_tos_and_country(flow: FlowContext):
+    await flow.update_status("📜 **[3/9] قبول الشروط...**")
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
-        await agree.wait_for(state="visible", timeout=12000)
+        await agree.wait_for(state="visible", timeout=20000)
         boxes = flow.page.get_by_role("checkbox")
         await boxes.nth(0).click()
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1)
         if await boxes.count() > 1:
             await boxes.nth(1).click()
         await agree.click()
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=30000)
+        await flow.page.wait_for_timeout(3000)
     except Exception:
         pass
 
 async def step3_enable_api(flow: FlowContext):
-    await flow.update_status(f"🔌 **[3/6] تفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🔌 **[4/9] فحص API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await flow.page.wait_for_timeout(5000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await flow.page.wait_for_timeout(8000)
     await flow.verify_page(["run.googleapis.com", "cloud console", "apis"], "تفعيل API")
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
     manage = flow.page.get_by_role("button", name=re.compile("Manage", re.I))
     disable_txt = flow.page.get_by_text(re.compile("Disable API", re.I))
     try:
-        await expect(enable.or_(manage)).to_be_visible(timeout=20000)
+        await expect(enable.or_(manage)).to_be_visible(timeout=25000)
         if await enable.is_visible():
             await enable.click()
             await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
         elif await manage.is_visible():
-            pass
+            await flow.update_status("⏩ **[4/9] API مفعل مسبقاً.**")
     except Exception as e:
         raise Exception(f"فشل تفعيل API: {e}")
 
-async def step4_create_service(flow: FlowContext):
-    await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`")
+async def step4_create_cloud_run(flow: FlowContext):
+    await flow.update_status(f"🚀 **[5/9] إنشاء الخدمة...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await flow.page.wait_for_timeout(7000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await flow.page.wait_for_timeout(10000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
-
     try:
         label = flow.page.get_by_text("Container Image URL").first
         await label.click()
         await flow.page.wait_for_timeout(500)
-        await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=35)
+        await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=40)
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
-
-    await flow.page.wait_for_timeout(5000)
-
-    # محاولة اختيار Instance-based (اختياري)
+    await flow.page.wait_for_timeout(4000)
     try:
-        radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
-        if await radio.is_visible(timeout=3000):
-            await radio.click()
-    except Exception:
-        try:
-            el = flow.page.get_by_text(re.compile("Instance-based", re.I)).first
-            if await el.is_visible(timeout=2000):
-                await el.click()
-        except Exception:
-            pass
-
-    try:
-        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=4000)
-    except Exception:
-        pass
-
-    try:
-        await flow.page.get_by_role("button", name="Hide").click(timeout=1500)
-    except Exception:
-        pass
-
-    await flow.page.keyboard.press("End")
-    await flow.page.wait_for_timeout(1500)
-    try:
+        await flow.page.get_by_role("radio", name="Allow public access").click()
+        await flow.page.get_by_role("radio", name="Instance-based").click()
+        try: await flow.page.get_by_role("button", name="Hide").click(timeout=2000)
+        except: pass
+        await flow.page.keyboard.press("End")
+        await flow.page.wait_for_timeout(2000)
         await flow.page.get_by_role("button", name="Create").click(force=True)
     except Exception as e:
-        raise Exception(f"فشل الضغط على Create: {e}")
+        raise Exception(f"فشل إعداد الخدمة: {e}")
 
-async def step5_wait_deploy(flow: FlowContext) -> str:
-    await flow.update_status(f"⏳ **[5/6] انتظار النشر...**\n📦 `{flow.project_id}`")
+async def step5_get_deployed_url(flow: FlowContext) -> str:
+    await flow.update_status(f"⏳ **[6/9] انتظار النشر...**\n📦 `{flow.project_id}`")
     loc = flow.page.locator('a[href*="run.app"]')
     await loc.wait_for(state="visible", timeout=360000)
     href = await loc.get_attribute("href")
     if not href: raise Exception("لم أستطع قراءة الرابط.")
     return href
 
-async def step6_finalize(flow: FlowContext, deploy_url: str):
-    await flow.update_status("✅ **[6/6] اكتمل النشر! جاري التحقق...**")
-    await asyncio.sleep(1)
+async def retry_step(flow: FlowContext, name: str, fn):
+    last = None
+    for i in range(Config.MAX_RETRIES):
+        try: return await fn(flow)
+        except (AccountError, GoogleVerifyError, TaskCancelledError, PageMismatchError) as e: raise e
+        except Exception as e:
+            last = e
+            if i < Config.MAX_RETRIES - 1:
+                await flow.update_status(f"⚠️ إعادة ({i+1})...\n`{str(e)[:100]}`")
+                await asyncio.sleep(2)
+    raise last
 
-# ═══════════════════════════════════════════════════════════════════════════
-# VLESS + Result
-# ═══════════════════════════════════════════════════════════════════════════
-async def send_result(chat_id: int, host: str, duration: float):
-    vless = VLESS_TEMPLATE.format(uuid=VLESS_UUID, host=host)
-    region = extract_region_from_host(host)
-    country = country_from_region(region)
-    mins, secs = divmod(int(duration), 60)
-    dur_str = f"{mins}د {secs}ث" if mins else f"{secs}ث"
-    await client.send_message(
-        chat_id,
-        f"✅ **تم النشر بنجاح!**\n\n"
-        f"⏱ **المدة:** {dur_str}\n"
-        f"🌍 **الدولة/المنطقة:** {country} (`{region}`)\n\n"
-        f"🔗 **VLESS:**\n`{vless}`",
-    )
+async def send_outputs(chat_id: int, domain: str):
+    await client.send_message(chat_id, f"🔗 **VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`")
+    try:
+        bio = io.BytesIO(JSON_TEMPLATE.replace("__DOMAIN__", domain).encode("utf-8"))
+        bio.name = f"v2ray-{sanitize_filename(domain)}.json"
+        await client.send_file(chat_id, bio, force_document=True, attributes=[DocumentAttributeFilename(bio.name)], caption="📄 JSON")
+    except: pass
+    try:
+        bio = io.BytesIO(build_darktunnel_uri_with_host(domain).encode("utf-8"))
+        bio.name = f"زين و اسيا مجاني - {sanitize_filename(domain)}.dark"
+        await client.send_file(chat_id, bio, force_document=True, attributes=[DocumentAttributeFilename(bio.name)], caption="🌑 DarkTunnel")
+    except: pass
 
-# ═══════════════════════════════════════════════════════════════════════════
-# PROCESS TASK
-# ═══════════════════════════════════════════════════════════════════════════
 async def process_task(task: Dict[str, Any]):
     tid, chat_id, msg_id = task["id"], task["chat_id"], task["message_id"]
-    sso_url = task["sso_url"]
-    project = extract_project_id(sso_url)
+    project = extract_project_id(task["sso_url"])
     temp_dir, context, flow = None, None, None
-    start_time = time.time()
-
     if not project:
         await client.edit_message(chat_id, msg_id, "❌ الرابط لا يحتوي Project ID.")
         await db.update_task(tid, status="failed", error="no_project_id")
         return
-
-    # ✅ فحص إذا الرابط مستخدم من قبل
-    if await db.is_url_used(sso_url):
-        await client.edit_message(chat_id, msg_id, "⚠️ هذا الرابط مستخدم من قبل!")
-        try:
-            path = os.path.join(Config.SCREENSHOT_DIR, f"used_{tid}.png")
-            # صورة وهمية بسيطة أو نرسل رسالة فقط
-            await client.send_message(
-                chat_id,
-                f"🚫 **الرابط مستخدم من قبل!**\n\n"
-                f"📦 `{project}`\n\n"
-                f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
-            )
-        except Exception:
-            pass
-        await db.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
-        return
-
     await db.update_task(tid, project_id=project)
-
     try:
         temp_dir = tempfile.mkdtemp()
         async with async_playwright() as p:
@@ -760,46 +687,38 @@ async def process_task(task: Dict[str, Any]):
             )
             page = context.pages[0] if context.pages else await context.new_page()
             flow = FlowContext(page, chat_id, project, tid, msg_id)
-
-            await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(3000)
-
-            await step1_open_and_welcome(flow)
-            await step2_accept_tos(flow)
-            await step3_enable_api(flow)
-            await step4_create_service(flow)
-            deploy_url = await step5_wait_deploy(flow)
-            await step6_finalize(flow, deploy_url)
-
-            host = extract_domain_from_service_url(deploy_url)
-            duration = time.time() - start_time
-
-            # حفظ الرابط كمستخدم
-            await db.mark_url_used(sso_url, project, deploy_url)
-
-            # إرسال النتيجة
-            await send_result(chat_id, host, duration)
+            await flow.update_status("⏳ **تحضير المتصفح...**")
+            await asyncio.sleep(3)
+            await page.goto(task["sso_url"], wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_timeout(4000)
+            await retry_step(flow, "welcome", step1_welcome_screen)
+            await retry_step(flow, "tos", step2_tos_and_country)
+            await retry_step(flow, "enable_api", step3_enable_api)
+            await retry_step(flow, "create_run", step4_create_cloud_run)
+            deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
+            domain = extract_domain_from_service_url(deploy_url)
+            await flow.update_status(f"✅ **[9/9] تم النشر!**\n\n🌐 `{domain}`\n\n⏳ إرسال الملفات...", buttons=[])
+            await send_outputs(chat_id, domain)
             await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
-
     except TaskCancelledError:
         logger.info(f"Task #{tid} cancelled.")
-        if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
+        if flow: await flow.update_status("🛑 تم الإلغاء.", take_screenshot=False, buttons=[])
     except PageMismatchError as pme:
         logger.warning(f"Task #{tid} mismatch: {pme}")
-        if flow: await flow.send_error_photo(f"🚫 **صفحة غير متوقعة:**\n{str(pme)[:300]}")
+        btn = [[Button.inline("🔁 إعادة", data=f"retry_{tid}".encode())]]
+        if flow: await flow.update_status(f"🚫 **صفحة غير متوقعة:**\n\n{str(pme)[:300]}", buttons=btn)
         await db.update_task(tid, status="failed", error="page_mismatch", finished_at=datetime.utcnow().isoformat())
     except GoogleVerifyError as gve:
-        if flow: await flow.send_error_photo(f"🚫 **حماية جوجل:**\n{str(gve)}")
+        btn = [[Button.inline("🔁 إعادة", data=f"retry_{tid}".encode())]]
+        if flow: await flow.update_status(f"🚫 **حماية جوجل:**\n\n{str(gve)}", buttons=btn)
         await db.update_task(tid, status="failed", error="google_verify", finished_at=datetime.utcnow().isoformat())
     except AccountError as ae:
-        if flow: await flow.send_error_photo(f"🚫 **فشل الدخول:**\n{str(ae)}")
+        if flow: await flow.update_status(f"🚫 **فشل الدخول:**\n\n{str(ae)}", buttons=[])
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
-    except AlreadyDeployedError as ade:
-        if flow: await flow.send_error_photo(f"🚫 **الرابط مستخدم من قبل:**\n{str(ade)}")
-        await db.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
-        if flow: await flow.send_error_photo(f"❌ **فشل:**\n`{str(e)[:400]}`")
+        btn = [[Button.inline("🔁 إعادة", data=f"retry_{tid}".encode())]]
+        if flow: await flow.update_status(f"❌ **فشل:**\n\n`{str(e)[:400]}`", buttons=btn)
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
         if context:
@@ -813,10 +732,10 @@ async def worker():
         try:
             task = await db.next_pending_task()
             if not task:
-                await asyncio.sleep(2); continue
+                await asyncio.sleep(3); continue
             await process_task(task)
         except asyncio.CancelledError: break
-        except Exception: await asyncio.sleep(3)
+        except Exception: await asyncio.sleep(5)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # GITHUB UI
@@ -1109,15 +1028,6 @@ async def on_text(event):
     await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
     if await db.is_blocked(u.id): return await event.reply("🚫 محظور.")
     if await db.has_active_task(u.id): return await event.reply("⏳ مهمة قيد المعالجة.")
-
-    # فحص رابط مستخدم
-    if await db.is_url_used(sso):
-        await event.reply(
-            f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`\n\n"
-            f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
-        )
-        return
-
     msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n⏳ البدء...")
     await db.create_task(u.id, event.chat_id, msg.id, sso)
 
@@ -1147,7 +1057,7 @@ async def on_file(event):
     except Exception as e:
         return await event.reply(f"❌ فشل تحميل الملف: {e}")
 
-    await event.reply(f"📥 استُلم الملف ({len(content)} حرف). جاري الرفع...")
+    await event.reply(f"📥 استُلم الملف ({len(content)} حرف). جاري الرفع إلى GitHub...")
     await _do_edit_content(event, content)
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1173,12 +1083,20 @@ async def on_cancel_button(event):
     await db.update_task(int(event.pattern_match.group(1)), status="cancelled")
     await event.edit("🛑 أُرسل الإلغاء...", buttons=None)
 
+@client.on(events.CallbackQuery(pattern=r"^retry_(\d+)$"))
+async def on_retry_button(event):
+    tid = int(event.pattern_match.group(1))
+    await event.edit("🔄 إعادة...")
+    await db.update_task(tid, status="pending", error=None, started_at=None)
+    await event.edit("✅ جُدولت من جديد.")
+
 # ═══════════════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════
 async def main():
-    global db
+    global db, _BOT_LOOP
     Config.ensure_dirs()
+    _BOT_LOOP = asyncio.get_running_loop()
     db = Database(Config.DB_PATH)
     await db.recover_stuck_tasks()
     start_health_server()
