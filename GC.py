@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Full Edition + Referral System + Broadcast
-=======================================================================
-- إصلاح is_tokenless_sso: يفحص token= أولاً ثم نطاق الرابط الرئيسي.
-- 6 خطوات SSO سريعة، بدون صور أثناء العمل، صورة + رسالة عند الخطأ.
-- VLESS + المدة + الدولة عند النجاح.
-- GitHub للأدمن فقط + حفظ في bot_info.txt.
-- VIP / تجربة 7 أيام / حظر عبر ID.
-- نظام دعوات: رابط لكل مستخدم، كل إحالة = +5 ساعات استخدام.
-- زر Admin: 📢 إرسال رسالة للمستخدمين.
+Cloud Run Auto-Deploy Bot — Full Edition
+========================================
+- إصلاح is_tokenless_sso: token= أولاً، ثم accounts.google.com، ثم skills.google/google_sso.
+- قبول رابط SSO كنص أو كملف .txt.
+- 6 خطوات SSO، صورة + رسالة عند الخطأ، VLESS + مدة + دولة.
+- GitHub للأدمن فقط + bot_info.txt (تصدير/استيراد).
+- VIP / تجربة 7 أيام / حظر / دعوات (+5 ساعات) / بث.
 """
 
 import asyncio
@@ -86,7 +84,6 @@ class Config:
     LAB_COUNTRY = _env("LAB_COUNTRY", "🇺🇸 أمريكا")
 
     PASSWORD_WAIT_SECONDS = int(_env("PASSWORD_WAIT_SECONDS", "180"))
-
     BOT_USERNAME = _env("BOT_USERNAME", "")
     REFERRAL_HOURS = int(_env("REFERRAL_HOURS", "5"))
 
@@ -187,22 +184,27 @@ def country_from_region(region: str) -> str:
 
 def is_tokenless_sso(url: str) -> bool:
     """يكتشف إن كان الرابط يحتاج كلمة سر.
-    - وجود token= → رابط SSO مع توكن (مباشر)
-    - النطاق الرئيسي accounts.google.com/... → بدون توكن
+    - token= → مباشر
+    - accounts.google.com → بدون توكن
+    - skills.google/google_sso بدون token → بدون توكن
     """
-    u = (url or "").strip().lower()
-    if "token=" in u:
+    u = (url or "").strip()
+    ul = u.lower()
+
+    if "token=" in ul:
         return False
+
     try:
-        p = urlparse(u)
-        host = (p.hostname or "").lower()
-        path = (p.path or "").lower()
+        host = (urlparse(ul).hostname or "").lower()
     except Exception:
-        host, path = "", ""
+        host = ""
+
     if "accounts.google.com" in host:
-        if "/addsession" in path or "/signin" in path or "/v3/signin" in path:
-            return True
         return True
+
+    if "skills.google" in host and "/google_sso" in ul:
+        return True
+
     return False
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1866,11 +1868,18 @@ async def on_text(event):
         except Exception: pass
         return await event.reply(f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
 
+    # 5) رابط SSO كنص
+    raw_sso = event.raw_text.strip()
     sso = None
-    for token in event.raw_text.strip().split():
+    for token in raw_sso.split():
         if extract_project_id(token):
             sso = token; break
+    if not sso and ("skills.google" in raw_sso or "accounts.google.com" in raw_sso or "qwiklabs" in raw_sso):
+        sso = raw_sso
     if not sso: return
+
+    logger.info(f"SSO URL received: has_token={'token=' in sso.lower()}, is_tokenless={is_tokenless_sso(sso)}, url_len={len(sso)}")
+
     u = await event.get_sender()
     await info.upsert_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
 
@@ -1946,6 +1955,43 @@ async def on_file(event):
             return await event.reply(f"❌ فشل تحميل الملف: {e}")
         await event.reply(f"📥 استُلم ({len(content)} حرف). جاري الرفع...")
         await _do_edit_content(event, content)
+        return
+
+    # ✅ قبول رابط SSO كملف .txt (لتجنب قصّ تيليجرام)
+    try:
+        raw = await event.download_media(bytes)
+        text = raw.decode("utf-8", errors="replace").strip()
+    except Exception as e:
+        return await event.reply(f"❌ فشل تحميل الملف: {e}")
+
+    sso = None
+    for token in text.split():
+        if extract_project_id(token):
+            sso = token; break
+    if not sso and ("skills.google" in text or "accounts.google.com" in text or "qwiklabs" in text):
+        sso = text.strip().splitlines()[0].strip()
+    if not sso:
+        return  # ليس رابط SSO، تجاهل
+
+    logger.info(f"SSO URL from file: has_token={'token=' in sso.lower()}, is_tokenless={is_tokenless_sso(sso)}, url_len={len(sso)}")
+
+    u = await event.get_sender()
+    await info.upsert_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+
+    access = await info.get_access(u.id)
+    if access.get("is_blocked"):
+        return await event.reply(blocked_message())
+    if not access["has_access"]:
+        return await event.reply(expired_message())
+
+    if await info.has_active_task(u.id):
+        return await event.reply("⏳ مهمة قيد المعالجة.")
+    if await info.is_url_used(sso):
+        return await event.reply(f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`")
+
+    need_pwd = "🔑" if is_tokenless_sso(sso) else "⚡"
+    msg = await event.reply(f"✅ استُلم من ملف! 📦 `{extract_project_id(sso)}`\n{need_pwd} البدء...")
+    await info.add_task(u.id, event.chat_id, msg.id, sso)
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.photo))
 async def on_photo(event):
@@ -1994,7 +2040,7 @@ async def cmd_start(event):
         f"⏱ **مدة المختبر:** {Config.LAB_DURATION}\n"
         f"🌍 **الدولة:** {Config.LAB_COUNTRY}\n\n"
         f"2️⃣ ادخل إلى المختبر واستخرج رابط **SSO**\n"
-        f"3️⃣ أرسل رابط SSO هنا وسأقوم بالنشر تلقائياً 🚀\n\n"
+        f"3️⃣ أرسل رابط SSO هنا (نصاً أو كملف .txt) وسأقوم بالنشر تلقائياً 🚀\n\n"
         f"🎁 **ادعُ أصدقاءك** عبر زر «رابط دعوتي» واحصل على **+{Config.REFERRAL_HOURS} ساعات** لكل صديق ينضم.\n\n"
         f"💡 **ملاحظة:** الرابط صالح مرة واحدة فقط.",
         buttons=buttons,
