@@ -7,8 +7,8 @@ Cloud Run Auto-Deploy Bot + Admin Panel + VIP + Trial 7d + Ban + GitHub Admin On
 - صورة + رسالة عند الخطأ / رابط مستخدم / حساب محذوف / خدمة موجودة.
 - VLESS + مدة + دولة عند النجاح.
 - GitHub للأدمن فقط + حفظ الحسابات في github_accounts.json.
-- لوحة Admin: مستخدمين البوت، حظر عبر ID، إعطاء VIP (7/30/90/365/مخصص)، تجربة 7 أيام تلقائية.
-- عند انتهاء الصلاحية: البوت يتوقف ويرسل رسالة للتواصل مع @DDarkNetConfigs_1.
+- لوحة Admin: مستخدمين البوت، حظر عبر ID، إعطاء VIP (7/30/90/365/مخصص)، تجربة 7 أيام.
+- حفظ جميع معلومات المستخدمين في users_data.json + SQLite (يبقى بعد إعادة التشغيل).
 """
 
 import asyncio
@@ -62,6 +62,7 @@ class Config:
     DATA_DIR       = Path(_env("DATA_DIR", "data")).absolute()
     DB_PATH        = str(DATA_DIR / "bot.db")
     GITHUB_ACCOUNTS_FILE = str(Path(_env("GITHUB_ACCOUNTS_FILE", "github_accounts.json")).absolute())
+    USERS_FILE     = str(Path(_env("USERS_FILE", "users_data.json")).absolute())
     SESSION_NAME   = str(DATA_DIR / "session" / "bot")
     SCREENSHOT_DIR = str(Path(_env("SCREENSHOT_DIR", "screenshots")).absolute())
     LOG_DIR        = str(Path("logs").absolute())
@@ -148,7 +149,6 @@ class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
 class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
-class AccessDeniedError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
@@ -167,7 +167,7 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# JSON STORAGE (GitHub)
+# JSON STORAGES
 # ═══════════════════════════════════════════════════════════════════════════
 class GitHubStore:
     def __init__(self, path: str):
@@ -239,8 +239,122 @@ class GitHubStore:
             self._data[key] = accs
             self._save_sync()
 
+
+class UsersStore:
+    """يحفظ جميع معلومات المستخدمين في ملف JSON: {uid: {...}}"""
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = asyncio.Lock()
+        self._data: Dict[str, Dict[str, Any]] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    self._data = json.load(f)
+            else:
+                self._data = {}
+        except Exception as e:
+            logger.warning(f"فشل تحميل {self.path}: {e}")
+            self._data = {}
+
+    def _save_sync(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception as e:
+            logger.error(f"فشل حفظ {self.path}: {e}")
+
+    async def upsert(self, uid: int, uname: Optional[str], fname: Optional[str]) -> bool:
+        """يعيد True إذا كان المستخدم جديداً (ويُمنح تجربة)"""
+        async with self._lock:
+            key = str(uid)
+            is_new = key not in self._data
+            if is_new:
+                now = datetime.utcnow()
+                trial_end = now + timedelta(days=Config.TRIAL_DAYS)
+                self._data[key] = {
+                    "user_id": uid,
+                    "username": uname,
+                    "first_name": fname,
+                    "joined_at": now.isoformat(),
+                    "is_blocked": False,
+                    "vip_until": trial_end.isoformat(),
+                    "trial_granted": True,
+                }
+            else:
+                if uname is not None: self._data[key]["username"] = uname
+                if fname is not None: self._data[key]["first_name"] = fname
+            self._save_sync()
+            return is_new
+
+    async def get(self, uid: int) -> Optional[Dict[str, Any]]:
+        return self._data.get(str(uid))
+
+    async def set_blocked(self, uid: int, blocked: bool) -> bool:
+        async with self._lock:
+            key = str(uid)
+            if key not in self._data: return False
+            self._data[key]["is_blocked"] = bool(blocked)
+            self._save_sync()
+            return True
+
+    async def get_access(self, uid: int) -> Dict[str, Any]:
+        u = self._data.get(str(uid))
+        if not u:
+            return {"has_access": False, "reason": "no_user", "vip_until": None, "is_blocked": False}
+        if u.get("is_blocked"):
+            return {"has_access": False, "reason": "blocked", "vip_until": u.get("vip_until"), "is_blocked": True}
+        vu = u.get("vip_until")
+        if vu:
+            try:
+                dt = datetime.fromisoformat(vu)
+                if dt > datetime.utcnow():
+                    return {"has_access": True, "reason": "vip", "vip_until": vu, "is_blocked": False}
+            except Exception:
+                pass
+        return {"has_access": False, "reason": "expired", "vip_until": vu, "is_blocked": False}
+
+    async def grant_vip(self, uid: int, days: int) -> Optional[str]:
+        async with self._lock:
+            key = str(uid)
+            if key not in self._data: return None
+            now = datetime.utcnow()
+            base = now
+            old_vu = self._data[key].get("vip_until")
+            if old_vu:
+                try:
+                    old = datetime.fromisoformat(old_vu)
+                    if old > now: base = old
+                except Exception:
+                    pass
+            new_until = base + timedelta(days=days)
+            self._data[key]["vip_until"] = new_until.isoformat()
+            self._data[key]["trial_granted"] = True
+            self._save_sync()
+            return new_until.isoformat()
+
+    async def revoke_vip(self, uid: int) -> bool:
+        async with self._lock:
+            key = str(uid)
+            if key not in self._data: return False
+            self._data[key]["vip_until"] = datetime.utcnow().isoformat()
+            self._save_sync()
+            return True
+
+    async def list_users(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        items = list(self._data.values())
+        items.sort(key=lambda x: x.get("joined_at") or "", reverse=True)
+        return items[offset:offset + limit]
+
+    async def count_users(self) -> int:
+        return len(self._data)
+
 # ═══════════════════════════════════════════════════════════════════════════
-# DATABASE
+# DATABASE (للمهام فقط)
 # ═══════════════════════════════════════════════════════════════════════════
 class Database:
     def __init__(self, path: str):
@@ -262,15 +376,6 @@ class Database:
     def _init(self):
         with self._tx() as c:
             c.executescript("""
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
-                    username TEXT,
-                    first_name TEXT,
-                    joined_at TEXT,
-                    is_blocked INTEGER DEFAULT 0,
-                    vip_until TEXT,
-                    trial_granted INTEGER DEFAULT 0
-                );
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER, chat_id INTEGER, message_id INTEGER,
@@ -288,105 +393,7 @@ class Database:
             """)
             try: c.execute("ALTER TABLE tasks ADD COLUMN message_id INTEGER")
             except: pass
-            try: c.execute("ALTER TABLE users ADD COLUMN vip_until TEXT")
-            except: pass
-            try: c.execute("ALTER TABLE users ADD COLUMN trial_granted INTEGER DEFAULT 0")
-            except: pass
 
-    # ---------------- Users & Access ----------------
-    async def add_user(self, uid, uname, fname) -> bool:
-        """يعيد True إذا كان المستخدم جديداً"""
-        async with self._lock:
-            with self._tx() as c:
-                row = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
-                is_new = row is None
-                if is_new:
-                    now = datetime.utcnow()
-                    trial_end = now + timedelta(days=Config.TRIAL_DAYS)
-                    c.execute(
-                        "INSERT INTO users (user_id,username,first_name,joined_at,is_blocked,vip_until,trial_granted) "
-                        "VALUES (?,?,?,?,0,?,1)",
-                        (uid, uname, fname, now.isoformat(), trial_end.isoformat())
-                    )
-                else:
-                    c.execute("UPDATE users SET username=? WHERE user_id=?", (uname, uid))
-                return is_new
-
-    async def is_blocked(self, uid) -> bool:
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
-                return bool(r[0]) if r else False
-
-    async def set_blocked(self, uid: int, blocked: bool) -> bool:
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
-                if not r: return False
-                c.execute("UPDATE users SET is_blocked=? WHERE user_id=?", (1 if blocked else 0, uid))
-                return True
-
-    async def get_access(self, uid: int) -> Dict[str, Any]:
-        """يعيد حالة الوصول: has_access, reason, vip_until, is_blocked"""
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute("SELECT is_blocked, vip_until, joined_at FROM users WHERE user_id=?", (uid,)).fetchone()
-                if not r:
-                    return {"has_access": False, "reason": "no_user", "vip_until": None, "is_blocked": False}
-                if r["is_blocked"]:
-                    return {"has_access": False, "reason": "blocked", "vip_until": r["vip_until"], "is_blocked": True}
-                vu = r["vip_until"]
-                if vu:
-                    try:
-                        dt = datetime.fromisoformat(vu)
-                        if dt > datetime.utcnow():
-                            return {"has_access": True, "reason": "vip", "vip_until": vu, "is_blocked": False}
-                    except Exception:
-                        pass
-                return {"has_access": False, "reason": "expired", "vip_until": vu, "is_blocked": False}
-
-    async def grant_vip(self, uid: int, days: int) -> Optional[str]:
-        """يمنح VIP لعدد أيام ويعيد تاريخ الانتهاء"""
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute("SELECT user_id, vip_until FROM users WHERE user_id=?", (uid,)).fetchone()
-                if not r: return None
-                now = datetime.utcnow()
-                base = now
-                if r["vip_until"]:
-                    try:
-                        old = datetime.fromisoformat(r["vip_until"])
-                        if old > now:
-                            base = old
-                    except Exception:
-                        pass
-                new_until = base + timedelta(days=days)
-                c.execute("UPDATE users SET vip_until=? WHERE user_id=?", (new_until.isoformat(), uid))
-                return new_until.isoformat()
-
-    async def revoke_vip(self, uid: int) -> bool:
-        async with self._lock:
-            with self._tx() as c:
-                r = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
-                if not r: return False
-                c.execute("UPDATE users SET vip_until=? WHERE user_id=?", (datetime.utcnow().isoformat(), uid))
-                return True
-
-    async def list_users(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-        async with self._lock:
-            with self._tx() as c:
-                rows = c.execute(
-                    "SELECT user_id, username, first_name, joined_at, is_blocked, vip_until FROM users "
-                    "ORDER BY joined_at DESC LIMIT ? OFFSET ?", (limit, offset)
-                ).fetchall()
-                return [dict(r) for r in rows]
-
-    async def count_users(self) -> int:
-        async with self._lock:
-            with self._tx() as c:
-                return c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-
-    # ---------------- Tasks ----------------
     async def create_task(self, uid, chat_id, msg_id, url):
         async with self._lock:
             with self._tx() as c:
@@ -431,7 +438,6 @@ class Database:
             with self._tx() as c:
                 return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
-    # ---------------- Used URLs ----------------
     async def is_url_used(self, url: str) -> bool:
         async with self._lock:
             with self._tx() as c:
@@ -463,6 +469,7 @@ Config.ensure_dirs()
 client = TelegramClient(Config.SESSION_NAME, Config.API_ID, Config.API_HASH)
 db: Optional[Database] = None
 gh_store: Optional[GitHubStore] = None
+users: Optional[UsersStore] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
 # GITHUB CLIENT
@@ -971,13 +978,17 @@ async def worker():
 async def is_admin(uid: int) -> bool:
     if Config.ADMIN_IDS:
         return uid in Config.ADMIN_IDS
-    async with db._lock:
-        with db._tx() as c:
-            row = c.execute("SELECT user_id FROM users ORDER BY joined_at ASC LIMIT 1").fetchone()
-            return row is not None and row["user_id"] == uid
+    # إذا لم يُضبط: أول مستخدم في users_data.json
+    items = list((users._data if users else {}).values())
+    if not items: return False
+    items.sort(key=lambda x: x.get("joined_at") or "")
+    try:
+        return int(items[0]["user_id"]) == uid
+    except Exception:
+        return False
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB UI (للأدمن فقط)
+# GITHUB UI
 # ═══════════════════════════════════════════════════════════════════════════
 _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
@@ -1037,12 +1048,13 @@ async def render_admin_home(event_or_uid, edit: bool = True):
             return await event_or_uid.answer("للمشرف فقط.", alert=True)
         return await client.send_message(chat_id, "🚫 للمشرف فقط.")
 
-    total = await db.count_users()
+    total = await users.count_users()
     text = (
         f"👑 **لوحة الأدمن**\n\n"
         f"👥 إجمالي المستخدمين: **{total}**\n"
         f"🆓 تجربة مجانية: **{Config.TRIAL_DAYS} أيام**\n"
-        f"💬 الدعم: {Config.SUPPORT_USERNAME}\n\n"
+        f"💬 الدعم: {Config.SUPPORT_USERNAME}\n"
+        f"💾 المستخدمون محفوظون في: `users_data.json`\n\n"
         f"اختر إجراءً:"
     )
     buttons = [
@@ -1067,14 +1079,15 @@ async def cb_adm_users(event):
         return await event.answer("للمشرف فقط.", alert=True)
     offset = int(event.pattern_match.group(1))
     limit = 10
-    users = await db.list_users(limit=limit, offset=offset)
-    total = await db.count_users()
-    if not users:
+    users_list = await users.list_users(limit=limit, offset=offset)
+    total = await users.count_users()
+    if not users_list:
         return await event.edit("لا مستخدمين.", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
     lines = [f"👥 **المستخدمين ({total})** — صفحة {offset//limit + 1}\n"]
-    for u in users:
-        status = "🚫 محظور" if u["is_blocked"] else "✅ نشط"
-        vip = u["vip_until"]
+    for u in users_list:
+        uid = u.get("user_id")
+        status = "🚫 محظور" if u.get("is_blocked") else "✅ نشط"
+        vip = u.get("vip_until")
         vip_str = "—"
         if vip:
             try:
@@ -1086,10 +1099,11 @@ async def cb_adm_users(event):
                     vip_str = "⛔ منتهي"
             except Exception:
                 vip_str = "—"
-        uname = f"@{u['username']}" if u["username"] else "—"
+        uname = f"@{u['username']}" if u.get("username") else "—"
+        joined = (u.get("joined_at") or "")[:10]
         lines.append(
-            f"🆔 `{u['user_id']}` | {uname}\n"
-            f"   👤 {u['first_name'] or '—'} | {status} | {vip_str}"
+            f"🆔 `{uid}` | {uname}\n"
+            f"   👤 {u.get('first_name') or '—'} | {status} | {vip_str} | 📅 {joined}"
         )
     buttons = []
     nav = []
@@ -1160,9 +1174,9 @@ async def cb_adm_vip_days(event):
     _state(uid).pop("awaiting", None)
     if not target:
         return await event.answer("انتهت الصلاحية.", alert=True)
-    new_until = await db.grant_vip(target, days)
+    new_until = await users.grant_vip(target, days)
     if not new_until:
-        return await event.edit(f"❌ المستخدم `{target}` غير موجود في البوت.", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
+        return await event.edit(f"❌ المستخدم `{target}` غير موجود.", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
     try:
         await client.send_message(target, f"🎉 تم منحك VIP لمدة **{days} يوم**!\n⏳ ينتهي: `{new_until}`")
     except Exception:
@@ -1184,7 +1198,7 @@ async def cb_adm_vip_custom(event):
     )
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB UI
+# GITHUB UI (تابع)
 # ═══════════════════════════════════════════════════════════════════════════
 @client.on(events.CallbackQuery(data=b"gh_menu"))
 async def cb_gh_menu(event):
@@ -1452,11 +1466,9 @@ async def on_text(event):
     uid = event.sender_id
     st = _state(uid)
 
-    # 1) انتظار محتوى ملف (GitHub edit)
     if st.get("awaiting") == "edit_content":
         return await _do_edit_content(event, event.raw_text)
 
-    # 2) انتظارات لوحة الأدمن
     awaiting = st.get("awaiting")
     if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
         txt = event.raw_text.strip()
@@ -1465,13 +1477,13 @@ async def on_text(event):
         target = int(txt)
         st.pop("awaiting", None)
         if awaiting == "adm_ban_id":
-            ok = await db.set_blocked(target, True)
+            ok = await users.set_blocked(target, True)
             return await event.reply(
                 f"🚫 {'تم حظر' if ok else 'المستخدم غير موجود:'} `{target}`",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
             )
         if awaiting == "adm_unban_id":
-            ok = await db.set_blocked(target, False)
+            ok = await users.set_blocked(target, False)
             return await event.reply(
                 f"✅ {'تم إلغاء حظر' if ok else 'المستخدم غير موجود:'} `{target}`",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
@@ -1485,7 +1497,7 @@ async def on_text(event):
             ]
             return await event.reply(f"⭐ اختر المدة لـ `{target}`:", buttons=buttons)
         if awaiting == "adm_revoke_id":
-            ok = await db.revoke_vip(target)
+            ok = await users.revoke_vip(target)
             return await event.reply(
                 f"❌ {'تم سحب VIP من' if ok else 'المستخدم غير موجود:'} `{target}`",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
@@ -1499,7 +1511,7 @@ async def on_text(event):
         st.pop("awaiting", None)
         if not target:
             return await event.reply("انتهت الصلاحية.")
-        new_until = await db.grant_vip(target, days)
+        new_until = await users.grant_vip(target, days)
         if not new_until:
             return await event.reply(f"❌ `{target}` غير موجود.")
         try:
@@ -1511,21 +1523,18 @@ async def on_text(event):
             buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
         )
 
-    # 3) رابط SSO
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
             sso = token; break
     if not sso: return
     u = await event.get_sender()
-    await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+    await users.upsert(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
 
-    # فحص الحظر
-    if await db.is_blocked(u.id):
+    if await users.get_access(u.id) and (await users.get_access(u.id)).get("is_blocked"):
         return await event.reply(blocked_message())
 
-    # فحص الوصول (VIP/تجربة)
-    access = await db.get_access(u.id)
+    access = await users.get_access(u.id)
     if not access["has_access"]:
         return await event.reply(expired_message())
 
@@ -1566,24 +1575,24 @@ async def on_file(event):
     await _do_edit_content(event, content)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# /start, /cancel, Callbacks
+# /start, /cancel
 # ═══════════════════════════════════════════════════════════════════════════
 @client.on(events.NewMessage(pattern=r"^/start$"))
 async def cmd_start(event):
     u = await event.get_sender()
-    is_new = await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+    is_new = await users.upsert(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
 
-    if await db.is_blocked(u.id):
+    access = await users.get_access(u.id)
+    if access.get("is_blocked"):
         return await event.respond(blocked_message())
 
-    access = await db.get_access(u.id)
     admin = await is_admin(u.id)
 
     buttons = []
     if admin:
         buttons.append([Button.inline("👑 لوحة الأدمن", data=b"adm_menu")])
+
     if not access["has_access"] and not admin:
-        # منتهي الصلاحية
         await event.respond(expired_message())
         return
 
@@ -1628,15 +1637,17 @@ async def on_cancel_button(event):
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════
 async def main():
-    global db, gh_store
+    global db, gh_store, users
     Config.ensure_dirs()
     db = Database(Config.DB_PATH)
     gh_store = GitHubStore(Config.GITHUB_ACCOUNTS_FILE)
+    users = UsersStore(Config.USERS_FILE)
     await db.recover_stuck_tasks()
     start_health_server()
     await client.start(bot_token=Config.BOT_TOKEN)
     logger.info("✅ Bot online")
     logger.info(f"💾 GitHub accounts file: {Config.GITHUB_ACCOUNTS_FILE}")
+    logger.info(f"💾 Users file: {Config.USERS_FILE} ({await users.count_users()} users)")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
     logger.info(f"🎁 Trial = {Config.TRIAL_DAYS} days | Support = {Config.SUPPORT_USERNAME}")
     workers = [asyncio.create_task(worker())]
