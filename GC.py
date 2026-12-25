@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — No-Token-Check Edition
-===================================================
-- إزالة كامل نظام اكتشاف الرابط (token= / كلمة سر).
-- أي رابط SSO يُفتح مباشرة ويكمل دون توقف.
-- 6 خطوات SSO، صورة + رسالة عند الخطأ، VLESS + مدة + دولة.
-- GitHub للأدمن فقط + bot_info.txt (تصدير/استيراد).
-- VIP / تجربة 7 أيام / حظر / دعوات (+5 ساعات) / بث.
+Cloud Run Auto-Deploy Bot — Full Edition + Video Button Manager
+================================================================
+- زر "شرح تركيب VLESS" بعد رسالة VLESS.
+- لوحة أدمن: 🧩 قائمة أزرار (إدارة أزرار البوت والفيديوهات).
+- حفظ file_id الفيديو في bot_info.txt.
+- كل الميزات السابقة (6 خطوات، دعوات، VIP، GitHub، بث...).
 """
 
 import asyncio
@@ -182,7 +181,7 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# BOT INFO TXT STORAGE
+# BOT INFO TXT STORAGE (مع الأزرار / الفيديوهات)
 # ═══════════════════════════════════════════════════════════════════════════
 class BotInfoStore:
     def __init__(self, path: str):
@@ -193,6 +192,7 @@ class BotInfoStore:
         self.tasks: List[Dict[str, Any]] = []
         self.used_urls: List[Dict[str, Any]] = []
         self.referrals: List[Dict[str, Any]] = []
+        self.buttons: Dict[str, str] = {}   # key -> file_id (مثلاً "vless_video")
         self._load()
 
     def _safe(self, v: Any) -> str:
@@ -256,7 +256,11 @@ class BotInfoStore:
                             "inviter_uid": int(inviter_uid) if inviter_uid.isdigit() else None,
                             "invited_at": invited_at,
                         })
-            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} GitHub، {len(self.referrals)} إحالة")
+                    elif section == "BUTTONS":
+                        while len(parts) < 2: parts.append("")
+                        key, fid = parts[:2]
+                        if key: self.buttons[key] = fid
+            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} GitHub، {len(self.referrals)} إحالة، {len(self.buttons)} زر")
         except Exception as e:
             logger.warning(f"فشل تحميل {self.path}: {e}")
 
@@ -305,6 +309,9 @@ class BotInfoStore:
                         self._safe(r.get("new_uid")), self._safe(r.get("inviter_uid")),
                         self._safe(r.get("invited_at")),
                     ]) + "\n")
+                f.write("=== BUTTONS ===\n")
+                for k, v in self.buttons.items():
+                    f.write("|".join([self._safe(k), self._safe(v)]) + "\n")
             os.replace(tmp, self.path)
         except Exception as e:
             logger.error(f"فشل حفظ {self.path}: {e}")
@@ -499,7 +506,7 @@ class BotInfoStore:
                 pass
             shutil.copy2(path, self.path)
             self.users.clear(); self.github.clear(); self.tasks.clear()
-            self.used_urls.clear(); self.referrals.clear()
+            self.used_urls.clear(); self.referrals.clear(); self.buttons.clear()
             self._load()
             return {
                 "users": len(self.users),
@@ -507,6 +514,7 @@ class BotInfoStore:
                 "tasks": len(self.tasks),
                 "used_urls": len(self.used_urls),
                 "referrals": len(self.referrals),
+                "buttons": len(self.buttons),
             }
 
     async def record_referral(self, new_uid: int, inviter_uid: int) -> bool:
@@ -542,6 +550,21 @@ class BotInfoStore:
 
     async def count_invites_by(self, inviter_uid: int) -> int:
         return sum(1 for r in self.referrals if r.get("inviter_uid") == inviter_uid)
+
+    # ---- Buttons (videos) ----
+    async def get_button_file(self, key: str) -> Optional[str]:
+        return self.buttons.get(key)
+
+    async def set_button_file(self, key: str, file_id: str):
+        async with self._lock:
+            self.buttons[key] = file_id
+            self._save_sync()
+
+    async def remove_button_file(self, key: str):
+        async with self._lock:
+            if key in self.buttons:
+                self.buttons.pop(key)
+                self._save_sync()
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH SERVER
@@ -951,7 +974,7 @@ async def step6_finalize(flow: FlowContext, deploy_url: str):
     await asyncio.sleep(1)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# VLESS + Result
+# VLESS + Result (مع زر شرح VLESS)
 # ═══════════════════════════════════════════════════════════════════════════
 async def send_result(chat_id: int, host: str, duration: float):
     vless = VLESS_TEMPLATE.format(uuid=VLESS_UUID, host=host)
@@ -959,13 +982,34 @@ async def send_result(chat_id: int, host: str, duration: float):
     country = country_from_region(region)
     mins, secs = divmod(int(duration), 60)
     dur_str = f"{mins}د {secs}ث" if mins else f"{secs}ث"
+
+    buttons = [[Button.inline("🎬 شرح تركيب VLESS على VPN", data=b"vless_video")]]
+
     await client.send_message(
         chat_id,
         f"✅ **تم النشر بنجاح!**\n\n"
         f"⏱ **المدة:** {dur_str}\n"
         f"🌍 **الدولة/المنطقة:** {country} (`{region}`)\n\n"
         f"🔗 **VLESS:**\n`{vless}`",
+        buttons=buttons,
     )
+
+@client.on(events.CallbackQuery(data=b"vless_video"))
+async def cb_vless_video(event):
+    await event.answer()
+    fid = await info.get_button_file("vless_video")
+    if not fid:
+        return await event.respond(
+            "⚠️ الفيديو غير مضبوط حالياً.\n💡 يمكن للأدمن إضافته من: 👑 لوحة الأدمن ← 🧩 قائمة أزرار"
+        )
+    try:
+        await client.send_file(
+            event.chat_id, fid,
+            caption="🎬 **شرح تركيب VLESS على VPN**",
+        )
+    except Exception as e:
+        logger.warning(f"vless_video send failed: {e}")
+        await event.respond(f"❌ فشل إرسال الفيديو: {e}")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # ACCESS MESSAGES
@@ -1173,6 +1217,7 @@ async def render_admin_home(event_or_uid, edit: bool = True):
         [Button.inline("📄 ملف معلومات", data=b"adm_info_download"),
          Button.inline("📤 إضافة ملف معلومات", data=b"adm_info_upload")],
         [Button.inline("📢 إرسال رسالة للمستخدمين", data=b"adm_broadcast")],
+        [Button.inline("🧩 قائمة أزرار", data=b"adm_buttons")],
         [Button.inline("📂 لوحة GitHub", data=b"gh_menu")],
     ]
     if edit and hasattr(event_or_uid, "edit"):
@@ -1198,6 +1243,67 @@ async def cb_adm_broadcast(event):
         buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
     )
 
+# ═══════════════════════════════════════════════════════════════════════════
+# ADMIN — BUTTONS MANAGER
+# ═══════════════════════════════════════════════════════════════════════════
+async def render_buttons_list(event, edit=True):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+
+    vless_fid = await info.get_button_file("vless_video")
+    lines = ["🧩 **قائمة أزرار البوت**\n"]
+    buttons = []
+
+    if vless_fid:
+        lines.append("✅ **زر: 🎬 شرح تركيب VLESS على VPN**\n   🎥 الفيديو: مضبوط")
+        buttons.append([
+            Button.inline("🎬 تغيير فيديو VLESS", data=b"btn_set_vless_video"),
+            Button.inline("🗑️ حذف فيديو VLESS", data=b"btn_del_vless_video"),
+        ])
+    else:
+        lines.append("❌ **زر: 🎬 شرح تركيب VLESS على VPN**\n   🎥 الفيديو: غير مضبوط")
+        buttons.append([Button.inline("➕ إضافة فيديو VLESS", data=b"btn_set_vless_video")])
+
+    buttons.append([Button.inline("🔄 تحديث", data=b"adm_buttons")])
+    buttons.append([Button.inline("🔙 رجوع", data=b"adm_menu")])
+
+    text = "\n".join(lines)
+    if edit:
+        try: return await event.edit(text, buttons=buttons)
+        except: pass
+    await client.send_message(event.chat_id, text, buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"adm_buttons"))
+async def cb_adm_buttons(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    await event.answer()
+    await render_buttons_list(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"btn_set_vless_video"))
+async def cb_btn_set_vless(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_vless_video"
+    await event.edit(
+        "🎬 **إرسال فيديو شرح VLESS**\n\n"
+        "أرسل الفيديو الآن كـ **Document** (ملف) أو **Video**.\n"
+        "سيتم حفظه تلقائياً وإرساله للمستخدمين عند الضغط على الزر.\n\n"
+        "أو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"btn_del_vless_video"))
+async def cb_btn_del_vless(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    await info.remove_button_file("vless_video")
+    await event.answer("🗑️ تم حذف الفيديو")
+    await render_buttons_list(event, edit=True)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ADMIN INFO EXPORT / IMPORT
+# ═══════════════════════════════════════════════════════════════════════════
 @client.on(events.CallbackQuery(data=b"adm_info_download"))
 async def cb_adm_info_download(event):
     if not await is_admin(event.sender_id):
@@ -1218,7 +1324,8 @@ async def cb_adm_info_download(event):
                 f"🔗 حسابات GitHub: {sum(len(v) for v in info.github.values())}\n"
                 f"📋 المهام: {len(info.tasks)}\n"
                 f"🔗 روابط مستخدمة: {len(info.used_urls)}\n"
-                f"🤝 الإحالات: {len(info.referrals)}"
+                f"🤝 الإحالات: {len(info.referrals)}\n"
+                f"🧩 الأزرار: {len(info.buttons)}"
             ),
         )
     except Exception as e:
@@ -1724,7 +1831,6 @@ async def on_text(event):
         except Exception: pass
         return await event.reply(f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
 
-    # رابط SSO
     raw_sso = event.raw_text.strip()
     sso = None
     for token in raw_sso.split():
@@ -1757,6 +1863,33 @@ async def on_file(event):
     st = _state(uid)
     awaiting = st.get("awaiting")
 
+    # 🎬 استلام فيديو شرح VLESS
+    if awaiting == "adm_vless_video":
+        if not await is_admin(uid): return
+        st.pop("awaiting", None)
+        doc = event.document
+        if not doc:
+            return await event.reply("❌ لم يتم استلام ملف.")
+        # نحاول إرسال الفيديو للتحقق من صلاحيته وحفظ file_id
+        try:
+            msg = await client.send_file(uid, doc)
+            fid = None
+            if msg and getattr(msg, "document", None):
+                fid = str(msg.document.id)
+            if not fid:
+                fid = str(doc.id)
+            await info.set_button_file("vless_video", fid)
+            await event.reply(
+                f"✅ **تم حفظ الفيديو بنجاح!**\n"
+                f"🆔 `{fid}`\n\n"
+                f"سيظهر للمستخدمين عند الضغط على زر «🎬 شرح تركيب VLESS على VPN».",
+                buttons=[[Button.inline("🧩 قائمة أزرار", data=b"adm_buttons"),
+                          Button.inline("🔙 رجوع", data=b"adm_menu")]],
+            )
+        except Exception as e:
+            await event.reply(f"❌ فشل حفظ الفيديو: {e}")
+        return
+
     if awaiting == "adm_broadcast_text":
         if not await is_admin(uid): return
         st.pop("awaiting", None)
@@ -1786,7 +1919,8 @@ async def on_file(event):
                 f"🔗 GitHub: {stats['github']}\n"
                 f"📋 المهام: {stats['tasks']}\n"
                 f"🔗 روابط: {stats['used_urls']}\n"
-                f"🤝 إحالات: {stats['referrals']}",
+                f"🤝 إحالات: {stats['referrals']}\n"
+                f"🧩 أزرار: {stats['buttons']}",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
             )
         except Exception as e:
@@ -1810,7 +1944,6 @@ async def on_file(event):
         await _do_edit_content(event, content)
         return
 
-    # قبول رابط SSO كملف .txt
     try:
         raw = await event.download_media(bytes)
         text = raw.decode("utf-8", errors="replace").strip()
@@ -1842,6 +1975,28 @@ async def on_file(event):
 
     msg = await event.reply(f"✅ استُلم من ملف! 📦 `{extract_project_id(sso)}`\n⚡ البدء...")
     await info.add_task(u.id, event.chat_id, msg.id, sso)
+
+@client.on(events.NewMessage(func=lambda e: e.is_private and e.video))
+async def on_video(event):
+    uid = event.sender_id
+    st = _state(uid)
+    if st.get("awaiting") == "adm_vless_video":
+        if not await is_admin(uid): return
+        st.pop("awaiting", None)
+        try:
+            # نرسل الفيديو للتحقق ونحفظ الـ ID
+            msg = await client.send_file(uid, event.video)
+            fid = str(event.video.id)
+            await info.set_button_file("vless_video", fid)
+            await event.reply(
+                f"✅ **تم حفظ الفيديو بنجاح!**\n"
+                f"🆔 `{fid}`\n\n"
+                f"سيظهر للمستخدمين عند الضغط على زر «🎬 شرح تركيب VLESS على VPN».",
+                buttons=[[Button.inline("🧩 قائمة أزرار", data=b"adm_buttons"),
+                          Button.inline("🔙 رجوع", data=b"adm_menu")]],
+            )
+        except Exception as e:
+            await event.reply(f"❌ فشل حفظ الفيديو: {e}")
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.photo))
 async def on_photo(event):
@@ -1979,7 +2134,7 @@ async def main():
         pass
     logger.info("✅ Bot online")
     logger.info(f"💾 Info file: {Config.INFO_FILE}")
-    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)}")
+    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)} | 🧩 Buttons: {len(info.buttons)}")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
     logger.info(f"🎁 Referral hours = {Config.REFERRAL_HOURS} | Bot: @{_bot_username}")
     workers = [asyncio.create_task(worker())]
