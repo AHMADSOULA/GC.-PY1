@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot + GitHub Device Flow Integration
-==========================================================
-- منطق Cloud Run الأصلي محفوظ كما هو.
-- إضافة: ربط GitHub عبر Device Flow (بدون Playwright، بدون OAuth callback).
-- إضافة: إدارة المستودعات والملفات (قراءة/تعديل/حذف) من داخل البوت.
+Cloud Run Auto-Deploy Bot + GitHub Full Inline UI (Multi-Account)
+=================================================================
+- منطق Cloud Run الأصلي محفوظ.
+- GitHub: كل شيء بأزرار Inline (بدون أوامر).
+- حفظ عدة حسابات GitHub لكل مستخدم Telegram + تبديل بينها.
 """
 
 import asyncio
@@ -42,7 +42,7 @@ from playwright.async_api import (
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
-# CONFIG & LOGGER
+# CONFIG
 # ═══════════════════════════════════════════════════════════════════════════
 def _env(key, default=None, required=False):
     v = os.getenv(key, default)
@@ -68,7 +68,6 @@ class Config:
     WORKER_COUNT = 1
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
-    # GitHub Device Flow
     GITHUB_CLIENT_ID = _env("GITHUB_CLIENT_ID", "")
 
     @classmethod
@@ -95,7 +94,7 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
-# TEMPLATES & UTILS (Cloud Run — كما هي)
+# TEMPLATES (Cloud Run — كما هي)
 # ═══════════════════════════════════════════════════════════════════════════
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
@@ -143,7 +142,7 @@ def build_darktunnel_uri_with_host(new_host: str) -> str:
     return darktunnel_encode(data)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# DATABASE (مع جدول github_tokens)
+# DATABASE (يدعم عدة حسابات GitHub)
 # ═══════════════════════════════════════════════════════════════════════════
 class Database:
     def __init__(self, path: str):
@@ -165,42 +164,73 @@ class Database:
     def _init(self):
         with self._tx() as c:
             c.executescript("""
-                CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, joined_at TEXT, is_blocked INTEGER DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, chat_id INTEGER, message_id INTEGER, sso_url TEXT, status TEXT DEFAULT 'pending', project_id TEXT, deploy_url TEXT, error TEXT, created_at TEXT, started_at TEXT, finished_at TEXT);
-                CREATE TABLE IF NOT EXISTS github_tokens (
+                CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY,
-                    access_token TEXT,
-                    github_login TEXT,
-                    linked_at TEXT
+                    username TEXT, first_name TEXT, joined_at TEXT,
+                    is_blocked INTEGER DEFAULT 0,
+                    active_github_id INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER, chat_id INTEGER, message_id INTEGER,
+                    sso_url TEXT, status TEXT DEFAULT 'pending',
+                    project_id TEXT, deploy_url TEXT, error TEXT,
+                    created_at TEXT, started_at TEXT, finished_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS github_accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    github_login TEXT NOT NULL,
+                    access_token TEXT NOT NULL,
+                    linked_at TEXT,
+                    UNIQUE(user_id, github_login)
                 );
             """)
             try: c.execute("ALTER TABLE tasks ADD COLUMN message_id INTEGER")
             except: pass
+            try: c.execute("ALTER TABLE users ADD COLUMN active_github_id INTEGER")
+            except: pass
 
     async def add_user(self, uid, uname, fname):
         async with self._lock:
-            with self._tx() as c: c.execute("INSERT INTO users (user_id,username,first_name,joined_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username", (uid, uname, fname, datetime.utcnow().isoformat()))
+            with self._tx() as c:
+                c.execute(
+                    "INSERT INTO users (user_id,username,first_name,joined_at) VALUES (?,?,?,?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",
+                    (uid, uname, fname, datetime.utcnow().isoformat())
+                )
 
     async def is_blocked(self, uid):
         async with self._lock:
-            with self._tx() as c: return bool(c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()[0])
+            with self._tx() as c:
+                r = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
+                return bool(r[0]) if r else False
 
     async def create_task(self, uid, chat_id, msg_id, url):
         async with self._lock:
             with self._tx() as c:
-                cur = c.execute("INSERT INTO tasks (user_id,chat_id,message_id,sso_url,status,created_at) VALUES (?,?,?,?, 'pending', ?)", (uid, chat_id, msg_id, url, datetime.utcnow().isoformat()))
+                cur = c.execute(
+                    "INSERT INTO tasks (user_id,chat_id,message_id,sso_url,status,created_at) "
+                    "VALUES (?,?,?,?, 'pending', ?)",
+                    (uid, chat_id, msg_id, url, datetime.utcnow().isoformat())
+                )
                 return cur.lastrowid
 
     async def has_active_task(self, uid):
         async with self._lock:
-            with self._tx() as c: return c.execute("SELECT 1 FROM tasks WHERE user_id=? AND status IN ('pending','processing') LIMIT 1", (uid,)).fetchone() is not None
+            with self._tx() as c:
+                return c.execute(
+                    "SELECT 1 FROM tasks WHERE user_id=? AND status IN ('pending','processing') LIMIT 1",
+                    (uid,)
+                ).fetchone() is not None
 
     async def next_pending_task(self):
         async with self._lock:
             with self._tx() as c:
                 r = c.execute("SELECT * FROM tasks WHERE status='pending' ORDER BY id ASC LIMIT 1").fetchone()
                 if not r: return None
-                c.execute("UPDATE tasks SET status='processing', started_at=? WHERE id=?", (datetime.utcnow().isoformat(), r["id"]))
+                c.execute("UPDATE tasks SET status='processing', started_at=? WHERE id=?",
+                          (datetime.utcnow().isoformat(), r["id"]))
                 return dict(r)
 
     async def update_task(self, tid, **fields):
@@ -217,30 +247,59 @@ class Database:
 
     async def recover_stuck_tasks(self):
         async with self._lock:
-            with self._tx() as c: return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
+            with self._tx() as c:
+                return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
-    # --- GitHub ---
-    async def save_github_token(self, uid, token, login):
+    # ---- GitHub multi-account ----
+    async def add_github_account(self, uid, login, token):
         async with self._lock:
             with self._tx() as c:
                 c.execute(
-                    "INSERT INTO github_tokens (user_id,access_token,github_login,linked_at) "
-                    "VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
-                    "access_token=excluded.access_token, github_login=excluded.github_login, "
-                    "linked_at=excluded.linked_at",
-                    (uid, token, login, datetime.utcnow().isoformat())
+                    "INSERT INTO github_accounts (user_id,github_login,access_token,linked_at) "
+                    "VALUES (?,?,?,?) ON CONFLICT(user_id,github_login) DO UPDATE SET "
+                    "access_token=excluded.access_token, linked_at=excluded.linked_at",
+                    (uid, login, token, datetime.utcnow().isoformat())
                 )
+                # اجعله الحساب النشط تلقائياً
+                row = c.execute(
+                    "SELECT id FROM github_accounts WHERE user_id=? AND github_login=?",
+                    (uid, login)
+                ).fetchone()
+                if row:
+                    c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (row["id"], uid))
 
-    async def get_github_token(self, uid):
+    async def list_github_accounts(self, uid):
         async with self._lock:
             with self._tx() as c:
-                r = c.execute("SELECT access_token, github_login FROM github_tokens WHERE user_id=?", (uid,)).fetchone()
-                return (r["access_token"], r["github_login"]) if r else (None, None)
+                rows = c.execute(
+                    "SELECT id, github_login, linked_at FROM github_accounts WHERE user_id=? ORDER BY linked_at DESC",
+                    (uid,)
+                ).fetchall()
+                return [dict(r) for r in rows]
 
-    async def delete_github_token(self, uid):
+    async def get_active_github(self, uid):
         async with self._lock:
             with self._tx() as c:
-                c.execute("DELETE FROM github_tokens WHERE user_id=?", (uid,))
+                r = c.execute(
+                    "SELECT ga.id, ga.github_login, ga.access_token FROM users u "
+                    "JOIN github_accounts ga ON ga.id = u.active_github_id "
+                    "WHERE u.user_id=?",
+                    (uid,)
+                ).fetchone()
+                return dict(r) if r else None
+
+    async def set_active_github(self, uid, account_id):
+        async with self._lock:
+            with self._tx() as c:
+                c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (account_id, uid))
+
+    async def remove_github_account(self, uid, account_id):
+        async with self._lock:
+            with self._tx() as c:
+                c.execute("DELETE FROM github_accounts WHERE user_id=? AND id=?", (uid, account_id))
+                # إذا كان النشط، اختر الأحدث
+                r = c.execute("SELECT id FROM github_accounts WHERE user_id=? ORDER BY linked_at DESC LIMIT 1", (uid,)).fetchone()
+                c.execute("UPDATE users SET active_github_id=? WHERE user_id=?", (r["id"] if r else None, uid))
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH SERVER
@@ -262,7 +321,7 @@ db: Optional[Database] = None
 _BOT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB DEVICE FLOW
+# GITHUB CLIENT
 # ═══════════════════════════════════════════════════════════════════════════
 GITHUB_API = "https://api.github.com"
 
@@ -280,6 +339,7 @@ class GitHubClient:
             async with s.get(url, **kw) as r:
                 if r.status == 401: raise GitHubError("Token غير صالح أو منتهي.")
                 if r.status == 404: raise GitHubError("المستودع أو الملف غير موجود.")
+                if r.status == 403: raise GitHubError("تجاوزت حد الطلبات أو لا صلاحية.")
                 r.raise_for_status()
                 return await r.json()
 
@@ -298,31 +358,43 @@ class GitHubClient:
         content = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
         return content, data["sha"]
 
-    async def put_file(self, owner, repo, path, content, message, sha=None, branch="main"):
+    async def get_file_meta(self, owner, repo, path):
+        data = await self._get(f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}")
+        if isinstance(data, list): raise GitHubError("هذا مسار مجلد.")
+        return data
+
+    async def put_file(self, owner, repo, path, content, message, sha=None, branch=None):
         payload = {
             "message": message,
             "content": base64.b64encode(content.encode("utf-8")).decode(),
-            "branch": branch,
         }
         if sha: payload["sha"] = sha
+        if branch: payload["branch"] = branch
         async with aiohttp.ClientSession(headers=self.headers) as s:
             async with s.put(f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}", json=payload) as r:
-                if r.status == 409: raise GitHubError("تعارض في SHA، أعد القراءة أولاً.")
-                if r.status == 403: raise GitHubError("ليس لديك صلاحية الكتابة على هذا المستودع.")
+                if r.status == 409: raise GitHubError("تعارض في SHA.")
+                if r.status == 403: raise GitHubError("لا صلاحية كتابة.")
+                if r.status == 404: raise GitHubError("المسار أو الفرع غير موجود.")
                 r.raise_for_status()
                 return await r.json()
 
-    async def delete_file(self, owner, repo, path, sha, message, branch="main"):
-        payload = {"message": message, "sha": sha, "branch": branch}
+    async def delete_file(self, owner, repo, path, sha, message, branch=None):
+        payload = {"message": message, "sha": sha}
+        if branch: payload["branch"] = branch
         async with aiohttp.ClientSession(headers=self.headers) as s:
             async with s.delete(f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}", json=payload) as r:
                 r.raise_for_status()
                 return await r.json()
 
-async def github_device_flow_start(chat_id: int):
-    """طلب device_code + user_code من GitHub وإرسالهما للمستخدم"""
+    async def get_repo(self, owner, repo):
+        return await self._get(f"{GITHUB_API}/repos/{owner}/{repo}")
+
+# ═══════════════════════════════════════════════════════════════════════════
+# GITHUB DEVICE FLOW
+# ═══════════════════════════════════════════════════════════════════════════
+async def github_device_flow_start(chat_id: int, msg_id: int):
     if not Config.GITHUB_CLIENT_ID:
-        return await client.send_message(chat_id, "❌ GITHUB_CLIENT_ID غير مضبوط في متغيرات البيئة.")
+        return await client.edit_message(chat_id, msg_id, "❌ GITHUB_CLIENT_ID غير مضبوط.")
     data = urllib.parse.urlencode({
         "client_id": Config.GITHUB_CLIENT_ID,
         "scope": "repo",
@@ -335,7 +407,7 @@ async def github_device_flow_start(chat_id: int):
     try:
         resp = json.loads(urllib.request.urlopen(req, timeout=15).read())
     except Exception as e:
-        return await client.send_message(chat_id, f"❌ فشل بدء Device Flow: {e}")
+        return await client.edit_message(chat_id, msg_id, f"❌ فشل بدء Device Flow: {e}")
 
     device_code = resp["device_code"]
     user_code   = resp["user_code"]
@@ -343,18 +415,18 @@ async def github_device_flow_start(chat_id: int):
     interval    = resp.get("interval", 5)
     expires_in  = resp.get("expires_in", 900)
 
-    msg = await client.send_message(
-        chat_id,
+    await client.edit_message(
+        chat_id, msg_id,
         f"🔗 **ربط حساب GitHub**\n\n"
         f"1️⃣ افتح الرابط: {verify_url}\n"
         f"2️⃣ أدخل الرمز: `{user_code}`\n"
         f"3️⃣ وافق على الصلاحيات\n\n"
-        f"⏳ الرمز صالح لمدة {expires_in // 60} دقيقة. البوت ينتظر الموافقة...",
+        f"⏳ البوت ينتظر الموافقة...",
+        buttons=[[Button.url("🌐 فتح صفحة التفويض", verify_url)]],
     )
-    return await github_device_flow_poll(chat_id, msg.id, device_code, interval, expires_in)
+    asyncio.create_task(github_device_flow_poll(chat_id, msg_id, device_code, interval, expires_in))
 
 async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expires_in):
-    """استقصاء حالة التفويض كل interval ثانية حتى الموافقة"""
     deadline = time.time() + expires_in
     while time.time() < deadline:
         await asyncio.sleep(interval)
@@ -375,7 +447,6 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
 
         if resp.get("access_token"):
             token = resp["access_token"]
-            # جلب اسم المستخدم
             req2 = urllib.request.Request(
                 f"{GITHUB_API}/user",
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
@@ -385,13 +456,12 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
                 login = json.loads(urllib.request.urlopen(req2, timeout=15).read()).get("login", "unknown")
             except Exception:
                 pass
-            await db.save_github_token(chat_id, token, login)
+            await db.add_github_account(chat_id, login, token)
             try:
                 await client.edit_message(
                     chat_id, msg_id,
-                    f"✅ **تم ربط GitHub بنجاح!**\n👤 الحساب: `{login}`\n\n"
-                    f"استخدم:\n/repos — عرض المستودعات\n/files owner/repo — عرض الملفات\n/github — إدارة الربط",
-                    buttons=[[Button.inline("❌ فصل الحساب", data=b"gh_unlink")]],
+                    f"✅ **تم الربط!**\n👤 الحساب: `{login}`\n\nاضغط أدناه للدخول إلى لوحة GitHub.",
+                    buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]],
                 )
             except Exception:
                 pass
@@ -404,7 +474,7 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
             interval += 5
             continue
         elif err == "expired_token":
-            try: await client.edit_message(chat_id, msg_id, "⏰ انتهت صلاحية الرمز. أعد المحاولة عبر /github")
+            try: await client.edit_message(chat_id, msg_id, "⏰ انتهت الصلاحية.", buttons=[[Button.inline("🔁 إعادة", data=b"gh_link")]])
             except: pass
             return
         elif err == "access_denied":
@@ -416,11 +486,11 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
             except: pass
             return
 
-    try: await client.edit_message(chat_id, msg_id, "⏰ انتهت المهلة. أعد المحاولة عبر /github")
+    try: await client.edit_message(chat_id, msg_id, "⏰ انتهت المهلة.", buttons=[[Button.inline("🔁 إعادة", data=b"gh_link")]])
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (Cloud Run — كما هو)
+# FLOW CONTEXT + SSO STEPS (Cloud Run — كما هي)
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -431,7 +501,7 @@ class FlowContext:
     async def check_cancel(self):
         status = await db.get_task_status(self.task_id)
         if status == "cancelled":
-            raise TaskCancelledError("تم إلغاء العملية بواسطة المستخدم.")
+            raise TaskCancelledError("تم إلغاء العملية.")
 
     async def update_status(self, text: str, take_screenshot: bool = True, buttons=None):
         await self.check_cancel()
@@ -461,21 +531,18 @@ class FlowContext:
         content = (await self.page.content()).lower()
         if "accounts.google.com" in url:
             if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
-                raise AccountError("الحساب غير موجود أو تم حذفه من Qwiklabs.")
+                raise AccountError("الحساب غير موجود.")
             if "verify it's you" in content or "2-step verification" in content:
-                raise GoogleVerifyError("جوجل تطلب التحقق من الهوية (Verify it's you).")
-            raise AccountError("توقف البوت عند واجهة Google Sign in. الرابط منتهي أو الحساب به مشكلة.")
+                raise GoogleVerifyError("جوجل تطلب التحقق.")
+            raise AccountError("توقف عند واجهة Google Sign in.")
         if not any(k in url or k in content for k in expected_keywords):
-            raise PageMismatchError(f"البوت ليس في صفحة ({step_name}) المتوقعة. قد يكون الرابط انتهت صلاحيته.")
+            raise PageMismatchError(f"ليس في صفحة ({step_name}) المتوقعة.")
 
-# ═══════════════════════════════════════════════════════════════════════════
-# SSO STEPS (Cloud Run — كما هي)
-# ═══════════════════════════════════════════════════════════════════════════
 async def step1_welcome_screen(flow: FlowContext):
-    await flow.update_status("⏳ **[1/9] جاري فتح الرابط والتحقق...**")
+    await flow.update_status("⏳ **[1/9] جاري فتح الرابط...**")
     await flow.page.wait_for_timeout(3000)
     await flow.verify_page(["cloudskillsboost", "console.cloud.google.com"], "الترحيب")
-    await flow.update_status("👋 **[2/9] جاري تجاوز شاشة الترحيب...**")
+    await flow.update_status("👋 **[2/9] تجاوز الترحيب...**")
     await flow.page.wait_for_timeout(10000)
     await flow.page.keyboard.press("Enter")
     try:
@@ -484,7 +551,7 @@ async def step1_welcome_screen(flow: FlowContext):
     except: pass
 
 async def step2_tos_and_country(flow: FlowContext):
-    await flow.update_status("📜 **[3/9] جاري قبول الشروط والأحكام...**")
+    await flow.update_status("📜 **[3/9] قبول الشروط...**")
     await flow.page.wait_for_timeout(15000)
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
@@ -500,7 +567,7 @@ async def step2_tos_and_country(flow: FlowContext):
         pass
 
 async def step3_enable_api(flow: FlowContext):
-    await flow.update_status(f"🔌 **[4/9] جاري فحص Cloud Run API...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🔌 **[4/9] فحص Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
     await flow.page.goto(url, wait_until="networkidle", timeout=90000)
     await flow.page.wait_for_timeout(15000)
@@ -514,12 +581,12 @@ async def step3_enable_api(flow: FlowContext):
             await enable.click()
             await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
         elif await manage.is_visible():
-            await flow.update_status("⏩ **[4/9] الـ API مفعل مسبقاً، جاري التخطي...**")
+            await flow.update_status("⏩ **[4/9] API مفعل مسبقاً.**")
     except Exception as e:
         raise Exception(f"فشل تفعيل API: {e}")
 
 async def step4_create_cloud_run(flow: FlowContext):
-    await flow.update_status(f"🚀 **[5/9] جاري إنشاء الخدمة...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"🚀 **[5/9] إنشاء الخدمة...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
     await flow.page.wait_for_timeout(15000)
@@ -544,7 +611,7 @@ async def step4_create_cloud_run(flow: FlowContext):
         raise Exception(f"فشل إعداد الخدمة: {e}")
 
 async def step5_get_deployed_url(flow: FlowContext) -> str:
-    await flow.update_status(f"⏳ **[6/9] جاري انتظار النشر واستخراج الرابط...**\n📦 `{flow.project_id}`")
+    await flow.update_status(f"⏳ **[6/9] انتظار النشر...**\n📦 `{flow.project_id}`")
     loc = flow.page.locator('a[href*="run.app"]')
     await loc.wait_for(state="visible", timeout=180000)
     href = await loc.get_attribute("href")
@@ -555,18 +622,14 @@ async def retry_step(flow: FlowContext, name: str, fn):
     last = None
     for i in range(Config.MAX_RETRIES):
         try: return await fn(flow)
-        except (AccountError, GoogleVerifyError, TaskCancelledError, PageMismatchError) as e:
-            raise e
+        except (AccountError, GoogleVerifyError, TaskCancelledError, PageMismatchError) as e: raise e
         except Exception as e:
             last = e
             if i < Config.MAX_RETRIES - 1:
-                await flow.update_status(f"⚠️ **خطأ مؤقت، إعادة محاولة ({i+1})...**\n`{str(e)[:100]}`")
+                await flow.update_status(f"⚠️ إعادة محاولة ({i+1})...\n`{str(e)[:100]}`")
                 await asyncio.sleep(2)
     raise last
 
-# ═══════════════════════════════════════════════════════════════════════════
-# OUTPUT & TASK PROCESSOR (Cloud Run — كما هو)
-# ═══════════════════════════════════════════════════════════════════════════
 async def send_outputs(chat_id: int, domain: str):
     await client.send_message(chat_id, f"🔗 **VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`")
     try:
@@ -600,12 +663,11 @@ async def process_task(task: Dict[str, Any]):
                     '--disable-blink-features=AutomationControlled', '--disable-infobars',
                     '--window-size=1920,1080'
                 ],
-                viewport={'width': 1920, 'height': 1080},
-                locale='en-US'
+                viewport={'width': 1920, 'height': 1080}, locale='en-US'
             )
             page = context.pages[0] if context.pages else await context.new_page()
             flow = FlowContext(page, chat_id, project, tid, msg_id)
-            await flow.update_status("⏳ **جاري تحضير المتصفح...**")
+            await flow.update_status("⏳ **تحضير المتصفح...**")
             await asyncio.sleep(5)
             await page.goto(task["sso_url"], wait_until="networkidle", timeout=90000)
             await asyncio.sleep(3)
@@ -615,20 +677,20 @@ async def process_task(task: Dict[str, Any]):
             await retry_step(flow, "create_run", step4_create_cloud_run)
             deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
             domain = extract_domain_from_service_url(deploy_url)
-            await flow.update_status(f"✅ **[9/9] تم النشر بنجاح!**\n\n🌐 `{domain}`\n\n⏳ جاري إرسال الملفات...", buttons=[])
+            await flow.update_status(f"✅ **[9/9] تم النشر!**\n\n🌐 `{domain}`\n\n⏳ إرسال الملفات...", buttons=[])
             await send_outputs(chat_id, domain)
             await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
     except TaskCancelledError:
-        logger.info(f"Task #{tid} was cancelled.")
-        if flow: await flow.update_status("🛑 **تم إلغاء العملية.**", take_screenshot=False, buttons=[])
+        logger.info(f"Task #{tid} cancelled.")
+        if flow: await flow.update_status("🛑 **تم الإلغاء.**", take_screenshot=False, buttons=[])
     except PageMismatchError as pme:
         logger.warning(f"Task #{tid} page mismatch: {pme}")
-        if flow: await flow.update_status(f"🚫 **الرابط انتهت صلاحيته أو غير صالح:**\n\n{str(pme)}", buttons=[])
+        if flow: await flow.update_status(f"🚫 **رابط غير صالح:**\n\n{str(pme)}", buttons=[])
         await db.update_task(tid, status="failed", error="page_mismatch", finished_at=datetime.utcnow().isoformat())
     except GoogleVerifyError as gve:
-        logger.warning(f"Task #{tid} hit Google Verify wall.")
-        btn = [[Button.inline("🔁 إعادة المحاولة (مسح الجلسة)", data=f"retry_{tid}".encode())]]
-        if flow: await flow.update_status(f"🚫 **حماية جوجل (Verify it's you):**\n\n{str(gve)}", buttons=btn)
+        logger.warning(f"Task #{tid} verify wall.")
+        btn = [[Button.inline("🔁 إعادة المحاولة", data=f"retry_{tid}".encode())]]
+        if flow: await flow.update_status(f"🚫 **حماية جوجل:**\n\n{str(gve)}", buttons=btn)
         await db.update_task(tid, status="failed", error="google_verify", finished_at=datetime.utcnow().isoformat())
     except AccountError as ae:
         logger.error(f"Account issue: {ae}")
@@ -636,7 +698,7 @@ async def process_task(task: Dict[str, Any]):
         await db.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
-        if flow: await flow.update_status(f"❌ **فشل البوت:**\n\n`{str(e)[:400]}`", buttons=[])
+        if flow: await flow.update_status(f"❌ **فشل:**\n\n`{str(e)[:400]}`", buttons=[])
         await db.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
         if context:
@@ -644,11 +706,7 @@ async def process_task(task: Dict[str, Any]):
             except: pass
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
-            logger.info(f"🗑️ تم حذف مجلد الجلسة المؤقت.")
 
-# ═══════════════════════════════════════════════════════════════════════════
-# WORKER (Cloud Run — كما هو)
-# ═══════════════════════════════════════════════════════════════════════════
 async def worker():
     while True:
         try:
@@ -660,175 +718,319 @@ async def worker():
         except Exception: await asyncio.sleep(5)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB HANDLERS
+# GITHUB UI (كل شيء بأزرار Inline)
 # ═══════════════════════════════════════════════════════════════════════════
-_pending_edit: Dict[int, tuple] = {}
+# حالة المستخدم: (state, data)
+_ui_state: Dict[int, Dict[str, Any]] = {}
 
-@client.on(events.NewMessage(pattern=r"^/github$"))
-async def cmd_github(event):
-    uid = event.sender_id
-    token, login = await db.get_github_token(uid)
-    if token:
-        await event.respond(
-            f"✅ حسابك مرتبط: **{login}**\n\n"
-            f"/repos — عرض المستودعات\n"
-            f"/files owner/repo [path] — عرض الملفات\n"
-            f"/read owner/repo path — قراءة ملف\n"
-            f"/edit owner/repo path — تعديل ملف\n"
-            f"/delete owner/repo path — حذف ملف",
-            buttons=[[Button.inline("❌ فصل الحساب", data=b"gh_unlink")]],
-        )
+def _state(uid: int) -> Dict[str, Any]:
+    return _ui_state.setdefault(uid, {})
+
+async def _require_active(uid: int):
+    acc = await db.get_active_github(uid)
+    if not acc:
+        return None
+    return acc
+
+async def render_github_home(event_or_uid, edit: bool = True):
+    """الصفحة الرئيسية لـ GitHub مع أزرار"""
+    if hasattr(event_or_uid, "sender_id"):
+        uid = event_or_uid.sender_id
+        chat_id = event_or_uid.chat_id
     else:
-        await event.respond(
-            "🔗 **ربط حساب GitHub**\nاضغط الزر للبدء:",
-            buttons=[[Button.inline("🔗 ربط GitHub", data=b"gh_link")]],
-        )
+        uid = event_or_uid
+        chat_id = event_or_uid
+
+    acc = await db.get_active_github(uid)
+    accounts = await db.list_github_accounts(uid)
+
+    lines = ["📂 **لوحة GitHub**\n"]
+    if acc:
+        lines.append(f"👤 الحساب النشط: `{acc['github_login']}`")
+        lines.append(f"🔢 عدد الحسابات المرتبطة: {len(accounts)}\n")
+    else:
+        lines.append("⚠️ لا يوجد حساب مرتبط حالياً.\n")
+
+    buttons = []
+    if acc:
+        buttons.append([Button.inline("📁 مستودعاتي", data=b"gh_repos")])
+        buttons.append([Button.inline("➕ إضافة حساب آخر", data=b"gh_link"),
+                        Button.inline("🔄 تبديل الحساب", data=b"gh_switch")])
+        buttons.append([Button.inline("❌ فصل الحساب النشط", data=b"gh_unlink_active")])
+    else:
+        buttons.append([Button.inline("➕ ربط حساب GitHub", data=b"gh_link")])
+        if accounts:
+            buttons.append([Button.inline("🔄 تبديل الحساب", data=b"gh_switch")])
+
+    text = "\n".join(lines)
+    if edit and hasattr(event_or_uid, "edit"):
+        try: return await event_or_uid.edit(text, buttons=buttons)
+        except: pass
+    await client.send_message(chat_id, text, buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"gh_menu"))
+async def cb_gh_menu(event):
+    await event.answer()
+    await render_github_home(event, edit=True)
 
 @client.on(events.CallbackQuery(data=b"gh_link"))
-async def on_gh_link(event):
+async def cb_gh_link(event):
     await event.answer("جاري بدء الربط...")
     await event.edit("⏳ جاري طلب رمز الربط من GitHub...")
-    asyncio.create_task(github_device_flow_start(event.chat_id))
+    await github_device_flow_start(event.chat_id, event.message_id)
 
-@client.on(events.CallbackQuery(data=b"gh_unlink"))
-async def on_gh_unlink(event):
-    await db.delete_github_token(event.sender_id)
-    await event.edit("✅ تم فصل حساب GitHub.")
+@client.on(events.CallbackQuery(data=b"gh_switch"))
+async def cb_gh_switch(event):
+    uid = event.sender_id
+    accounts = await db.list_github_accounts(uid)
+    if not accounts:
+        return await event.answer("لا توجد حسابات.", alert=True)
+    buttons = []
+    for a in accounts:
+        buttons.append([Button.inline(f"👤 {a['github_login']}", data=f"gh_use_{a['id']}".encode())])
+    buttons.append([Button.inline("🔙 رجوع", data=b"gh_menu")])
+    await event.edit("🔄 **اختر الحساب النشط:**", buttons=buttons)
 
-@client.on(events.NewMessage(pattern=r"^/repos$"))
-async def cmd_repos(event):
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("اربط حسابك أولاً عبر /github")
-    gh = GitHubClient(token)
+@client.on(events.CallbackQuery(pattern=r"^gh_use_(\d+)$"))
+async def cb_gh_use(event):
+    acc_id = int(event.pattern_match.group(1))
+    await db.set_active_github(event.sender_id, acc_id)
+    await event.answer("تم التبديل ✅")
+    await render_github_home(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"gh_unlink_active"))
+async def cb_gh_unlink_active(event):
+    uid = event.sender_id
+    acc = await db.get_active_github(uid)
+    if not acc: return await event.answer("لا يوجد حساب نشط.", alert=True)
+    await db.remove_github_account(uid, acc["id"])
+    await event.answer(f"تم فصل {acc['github_login']}")
+    await render_github_home(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"gh_repos"))
+async def cb_gh_repos(event):
+    uid = event.sender_id
+    acc = await _require_active(uid)
+    if not acc: return await event.answer("اربط حساباً أولاً.", alert=True)
+    gh = GitHubClient(acc["access_token"])
     try:
         repos = await gh.list_repos()
     except GitHubError as e:
-        return await event.reply(f"❌ {e}")
-    if not repos: return await event.reply("لا توجد مستودعات.")
-    lines = [f"📁 **مستودعاتك ({len(repos)}):**\n"]
-    for r in repos[:30]:
-        lines.append(f"• `{r['full_name']}` {'🔒' if r['private'] else '🌐'}")
-    if len(repos) > 30:
-        lines.append(f"\n... و {len(repos) - 30} أخرى")
-    lines.append("\nاستخدم `/files owner/repo` لعرض الملفات.")
-    await event.reply("\n".join(lines))
+        return await event.edit(f"❌ {e}", buttons=[[Button.inline("🔙 رجوع", data=b"gh_menu")]])
+    if not repos:
+        return await event.edit("لا توجد مستودعات.", buttons=[[Button.inline("🔙 رجوع", data=b"gh_menu")]])
+    _state(uid)["repos"] = repos
+    buttons = []
+    for i, r in enumerate(repos[:25]):
+        icon = "🔒" if r["private"] else "🌐"
+        buttons.append([Button.inline(f"{icon} {r['full_name']}", data=f"gh_repo_{i}".encode())])
+    if len(repos) > 25:
+        buttons.append([Button.inline(f"➡️ المزيد ({len(repos)-25})", data=b"gh_repos_more")])
+    buttons.append([Button.inline("🔙 رجوع", data=b"gh_menu")])
+    await event.edit(f"📁 **مستودعاتك ({len(repos)}):**", buttons=buttons)
 
-@client.on(events.NewMessage(pattern=r"^/files (\S+) ?(.*)$"))
-async def cmd_files(event):
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("اربط حسابك أولاً عبر /github")
-    full, path = event.pattern_match.group(1), event.pattern_match.group(2).strip()
-    if "/" not in full: return await event.reply("الصيغة: `/files owner/repo [path]`")
-    owner, repo = full.split("/", 1)
-    gh = GitHubClient(token)
+@client.on(events.CallbackQuery(data=b"gh_repos_more"))
+async def cb_gh_repos_more(event):
+    uid = event.sender_id
+    repos = _state(uid).get("repos", [])
+    _state(uid)["repos_offset"] = _state(uid).get("repos_offset", 0) + 25
+    off = _state(uid)["repos_offset"]
+    buttons = []
+    for i, r in enumerate(repos[off:off+25], start=off):
+        icon = "🔒" if r["private"] else "🌐"
+        buttons.append([Button.inline(f"{icon} {r['full_name']}", data=f"gh_repo_{i}".encode())])
+    if off + 25 < len(repos):
+        buttons.append([Button.inline(f"➡️ المزيد", data=b"gh_repos_more")])
+    buttons.append([Button.inline("🔙 رجوع", data=b"gh_repos")])
+    await event.edit(f"📁 **مستودعاتك ({len(repos)}):**", buttons=buttons)
+
+@client.on(events.CallbackQuery(pattern=r"^gh_repo_(\d+)$"))
+async def cb_gh_repo(event):
+    uid = event.sender_id
+    idx = int(event.pattern_match.group(1))
+    repos = _state(uid).get("repos", [])
+    if idx >= len(repos): return await event.answer("انتهت الصلاحية.", alert=True)
+    repo = repos[idx]
+    _state(uid)["repo"] = repo["full_name"]
+    _state(uid)["path"] = ""
+    await show_contents(event, repo["full_name"], "", edit=True)
+
+async def show_contents(event, repo_full, path, edit=True):
+    uid = event.sender_id
+    acc = await _require_active(uid)
+    if not acc: return await event.answer("اربط حساباً.", alert=True)
+    gh = GitHubClient(acc["access_token"])
+    owner, repo = repo_full.split("/", 1)
     try:
         items = await gh.list_contents(owner, repo, path)
     except GitHubError as e:
-        return await event.reply(f"❌ {e}")
+        return await event.edit(f"❌ {e}", buttons=[[Button.inline("🔙 رجوع", data=b"gh_repos")]])
     if isinstance(items, dict): items = [items]
-    lines = [f"📄 **{full}/{path}** ({len(items)})\n"]
-    for it in items[:50]:
+
+    _state(uid)["current_items"] = items
+    _state(uid)["path"] = path
+
+    title = f"📂 `{repo_full}/{path}`" if path else f"📂 `{repo_full}`"
+    lines = [title, f"عناصر: {len(items)}\n"]
+    buttons = []
+    for i, it in enumerate(items[:30]):
         icon = "📁" if it["type"] == "dir" else "📄"
-        lines.append(f"{icon} `{it['name']}`  ({it.get('size', 0)}B)")
-    if len(items) > 50:
-        lines.append(f"\n... و {len(items) - 50} أخرى")
-    await event.reply("\n".join(lines))
-
-@client.on(events.NewMessage(pattern=r"^/read (\S+) (\S+)$"))
-async def cmd_read(event):
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("اربط حسابك أولاً عبر /github")
-    full, path = event.pattern_match.group(1), event.pattern_match.group(2)
-    if "/" not in full: return await event.reply("الصيغة: `/read owner/repo path`")
-    owner, repo = full.split("/", 1)
-    gh = GitHubClient(token)
-    try:
-        content, sha = await gh.get_file(owner, repo, path)
-    except GitHubError as e:
-        return await event.reply(f"❌ {e}")
-    if len(content) > 3500:
-        bio = io.BytesIO(content.encode("utf-8")); bio.name = os.path.basename(path)
-        await client.send_file(event.chat_id, bio, force_document=True, caption=f"📄 {full}/{path}")
+        size = it.get("size", 0)
+        label = f"{icon} {it['name']}" + (f" ({size}B)" if it["type"] == "file" else "")
+        if it["type"] == "dir":
+            buttons.append([Button.inline(label, data=f"gh_dir_{i}".encode())])
+        else:
+            buttons.append([Button.inline(label, data=f"gh_file_{i}".encode())])
+    if len(items) > 30:
+        lines.append(f"\n... و {len(items)-30} أخرى")
+    if path:
+        buttons.append([Button.inline("⬆️ مجلد أعلى", data=b"gh_up")])
+    buttons.append([Button.inline("🔙 المستودعات", data=b"gh_repos"),
+                    Button.inline("🏠 الرئيسية", data=b"gh_menu")])
+    text = "\n".join(lines)
+    if edit:
+        try: await event.edit(text, buttons=buttons)
+        except: pass
     else:
-        await event.reply(f"📄 **{full}/{path}**\n```\n{content}\n```")
+        await client.send_message(event.chat_id, text, buttons=buttons)
 
-@client.on(events.NewMessage(pattern=r"^/edit (\S+) (\S+)$"))
-async def cmd_edit_start(event):
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("اربط حسابك أولاً عبر /github")
-    full, path = event.pattern_match.group(1), event.pattern_match.group(2)
-    if "/" not in full: return await event.reply("الصيغة: `/edit owner/repo path`")
-    owner, repo = full.split("/", 1)
-    gh = GitHubClient(token)
+@client.on(events.CallbackQuery(data=b"gh_up"))
+async def cb_gh_up(event):
+    uid = event.sender_id
+    path = _state(uid).get("path", "")
+    repo = _state(uid).get("repo")
+    if not repo: return await event.answer("لا يوجد مستودع.", alert=True)
+    new_path = "/".join(path.split("/")[:-1]) if path else ""
+    _state(uid)["path"] = new_path
+    await show_contents(event, repo, new_path, edit=True)
+
+@client.on(events.CallbackQuery(pattern=r"^gh_dir_(\d+)$"))
+async def cb_gh_dir(event):
+    uid = event.sender_id
+    idx = int(event.pattern_match.group(1))
+    items = _state(uid).get("current_items", [])
+    if idx >= len(items): return await event.answer("انتهت الصلاحية.", alert=True)
+    it = items[idx]
+    repo = _state(uid).get("repo")
+    path = _state(uid).get("path", "")
+    new_path = f"{path}/{it['name']}" if path else it["name"]
+    await show_contents(event, repo, new_path, edit=True)
+
+@client.on(events.CallbackQuery(pattern=r"^gh_file_(\d+)$"))
+async def cb_gh_file(event):
+    uid = event.sender_id
+    idx = int(event.pattern_match.group(1))
+    items = _state(uid).get("current_items", [])
+    if idx >= len(items): return await event.answer("انتهت الصلاحية.", alert=True)
+    it = items[idx]
+    acc = await _require_active(uid)
+    gh = GitHubClient(acc["access_token"])
+    repo = _state(uid)["repo"]
+    owner, rname = repo.split("/", 1)
+    path = _state(uid).get("path", "")
+    full_path = f"{path}/{it['name']}" if path else it["name"]
     try:
-        _, sha = await gh.get_file(owner, repo, path)
+        content, sha = await gh.get_file(owner, rname, full_path)
     except GitHubError as e:
-        return await event.reply(f"❌ {e}")
-    _pending_edit[event.sender_id] = (owner, repo, path, sha, "main")
-    await event.reply(f"✏️ أرسل المحتوى الجديد للملف `{full}/{path}` الآن.\n(أرسل `/cancel` للإلغاء)")
+        return await event.edit(f"❌ {e}", buttons=[[Button.inline("🔙 رجوع", data=b"gh_repos")]])
 
-@client.on(events.NewMessage(pattern=r"^/cancel$"))
-async def cmd_cancel_edit(event):
-    if _pending_edit.pop(event.sender_id, None):
-        await event.reply("تم الإلغاء.")
-    else:
-        await event.reply("لا يوجد شيء للإلغاء.")
+    _state(uid)["current_file"] = {"repo": repo, "path": full_path, "sha": sha}
+    preview = content[:1500]
+    text = f"📄 **{repo}/{full_path}**\n\n```\n{preview}\n```"
+    if len(content) > 1500:
+        text += f"\n\n... (المحتوى الكامل {len(content)} حرف)"
 
-@client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and not e.raw_text.startswith("/") and e.sender_id in _pending_edit))
-async def on_edit_content(event):
-    owner, repo, path, sha, branch = _pending_edit.pop(event.sender_id)
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("انتهت صلاحية الربط.")
-    gh = GitHubClient(token)
-    try:
-        await gh.put_file(owner, repo, path, event.raw_text, f"Edit {path} via bot", sha=sha, branch=branch)
-        await event.reply(f"✅ تم تحديث `{owner}/{repo}/{path}`.")
-    except GitHubError as e:
-        await event.reply(f"❌ {e}")
+    buttons = [
+        [Button.inline("✏️ تعديل", data=b"gh_edit"),
+         Button.inline("🗑️ حذف", data=b"gh_delete")],
+        [Button.inline("🔙 رجوع", data=b"gh_back_to_dir"),
+         Button.inline("🏠 الرئيسية", data=b"gh_menu")],
+    ]
+    await event.edit(text, buttons=buttons)
 
-@client.on(events.NewMessage(pattern=r"^/delete (\S+) (\S+)$"))
-async def cmd_delete(event):
-    token, _ = await db.get_github_token(event.sender_id)
-    if not token: return await event.reply("اربط حسابك أولاً عبر /github")
-    full, path = event.pattern_match.group(1), event.pattern_match.group(2)
-    if "/" not in full: return await event.reply("الصيغة: `/delete owner/repo path`")
-    owner, repo = full.split("/", 1)
-    gh = GitHubClient(token)
-    try:
-        _, sha = await gh.get_file(owner, repo, path)
-        await gh.delete_file(owner, repo, path, sha, f"Delete {path} via bot")
-        await event.reply(f"🗑️ تم حذف `{full}/{path}`.")
-    except GitHubError as e:
-        await event.reply(f"❌ {e}")
+@client.on(events.CallbackQuery(data=b"gh_back_to_dir"))
+async def cb_gh_back_to_dir(event):
+    uid = event.sender_id
+    repo = _state(uid).get("repo")
+    path = _state(uid).get("path", "")
+    if repo:
+        await show_contents(event, repo, path, edit=True)
 
-# ═══════════════════════════════════════════════════════════════════════════
-# CLOUD RUN HANDLERS (كما هي)
-# ═══════════════════════════════════════════════════════════════════════════
-@client.on(events.CallbackQuery(pattern=r"^cancel_(\d+)$"))
-async def on_cancel_button(event):
-    tid = int(event.pattern_match.group(1))
-    await db.update_task(tid, status="cancelled")
-    await event.edit("🛑 **تم إرسال أمر الإلغاء. سيتم إغلاق المتصفح وتوقف العملية فوراً...**", buttons=None)
-
-@client.on(events.CallbackQuery(pattern=r"^retry_(\d+)$"))
-async def on_retry_button(event):
-    tid = int(event.pattern_match.group(1))
-    await event.edit("🔄 **جاري مسح الجلسة وتدمير المتصفح...**")
-    await db.update_task(tid, status="pending", error=None, started_at=None)
-    await event.edit("✅ **تم مسح الجلسة. جاري إعادة المحاولة من جديد...**")
-
-@client.on(events.NewMessage(pattern=r"^/start$"))
-async def cmd_start(event):
-    u = await event.get_sender()
-    await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
-    await event.respond(
-        f"👋 أهلاً {u.first_name or 'صديقي'}!\n\n"
-        f"🚀 أرسل رابط SSO من Qwiklabs للنشر التلقائي.\n"
-        f"🔗 استخدم /github لربط حساب GitHub وإدارة ملفاتك."
+@client.on(events.CallbackQuery(data=b"gh_edit"))
+async def cb_gh_edit(event):
+    uid = event.sender_id
+    cf = _state(uid).get("current_file")
+    if not cf: return await event.answer("لا يوجد ملف محدد.", alert=True)
+    _state(uid)["awaiting"] = "edit_content"
+    await event.edit(
+        f"✏️ **أرسل المحتوى الجديد للملف:**\n`{cf['repo']}/{cf['path']}`\n\n"
+        f"أو أرسل /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"gh_cancel_await")]],
     )
 
-@client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and not e.raw_text.startswith("/") and e.sender_id not in _pending_edit))
-async def on_sso_message(event):
+@client.on(events.CallbackQuery(data=b"gh_cancel_await"))
+async def cb_gh_cancel_await(event):
+    uid = event.sender_id
+    _state(uid).pop("awaiting", None)
+    _state(uid).pop("awaiting_cf", None)
+    await event.answer("تم الإلغاء.")
+    await render_github_home(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"gh_delete"))
+async def cb_gh_delete(event):
+    uid = event.sender_id
+    cf = _state(uid).get("current_file")
+    if not cf: return await event.answer("لا يوجد ملف.", alert=True)
+    buttons = [[
+        Button.inline("✅ نعم، احذف", data=b"gh_confirm_delete"),
+        Button.inline("❌ لا", data=b"gh_back_to_dir"),
+    ]]
+    await event.edit(f"⚠️ **تأكيد الحذف:**\n`{cf['repo']}/{cf['path']}`", buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"gh_confirm_delete"))
+async def cb_gh_confirm_delete(event):
+    uid = event.sender_id
+    cf = _state(uid).pop("current_file", None)
+    if not cf: return await event.answer("لا يوجد ملف.", alert=True)
+    acc = await _require_active(uid)
+    gh = GitHubClient(acc["access_token"])
+    owner, repo = cf["repo"].split("/", 1)
+    try:
+        await gh.delete_file(owner, repo, cf["path"], cf["sha"], f"Delete {cf['path']} via bot")
+    except GitHubError as e:
+        return await event.edit(f"❌ {e}", buttons=[[Button.inline("🔙 رجوع", data=b"gh_back_to_dir")]])
+    await event.edit(f"🗑️ تم حذف `{cf['repo']}/{cf['path']}`.", buttons=[[Button.inline("🏠 الرئيسية", data=b"gh_menu")]])
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TEXT HANDLER FOR WAITING STATES
+# ═══════════════════════════════════════════════════════════════════════════
+@client.on(events.NewMessage(func=lambda e: e.is_private and e.raw_text and not e.raw_text.startswith("/")))
+async def on_text(event):
+    uid = event.sender_id
+    st = _state(uid)
+
+    # 1) في انتظار محتوى ملف جديد
+    if st.get("awaiting") == "edit_content":
+        cf = st.pop("current_file", None)
+        st.pop("awaiting", None)
+        if not cf:
+            return await event.reply("انتهت الصلاحية.")
+        acc = await _require_active(uid)
+        if not acc: return await event.reply("اربط حساباً.")
+        gh = GitHubClient(acc["access_token"])
+        owner, repo = cf["repo"].split("/", 1)
+        try:
+            await gh.put_file(owner, repo, cf["path"], event.raw_text, f"Edit {cf['path']} via bot", sha=cf["sha"])
+            await event.reply(
+                f"✅ تم تحديث `{cf['repo']}/{cf['path']}`.",
+                buttons=[[Button.inline("📂 العودة للملف", data=b"gh_back_to_dir"),
+                          Button.inline("🏠 الرئيسية", data=b"gh_menu")]],
+            )
+        except GitHubError as e:
+            await event.reply(f"❌ {e}")
+        return
+
+    # 2) رابط SSO للنشر
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
@@ -840,6 +1042,40 @@ async def on_sso_message(event):
     if await db.has_active_task(u.id): return await event.reply("⏳ لديك مهمة قيد المعالجة.")
     msg = await event.reply(f"✅ **تم استلام الرابط!**\n📦 `{extract_project_id(sso)}`\n⏳ جاري البدء...")
     await db.create_task(u.id, event.chat_id, msg.id, sso)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# /start + /github (احتياطي) + أوامر Cloud Run
+# ═══════════════════════════════════════════════════════════════════════════
+@client.on(events.NewMessage(pattern=r"^/start$"))
+async def cmd_start(event):
+    u = await event.get_sender()
+    await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+    await event.respond(
+        f"👋 أهلاً {u.first_name or 'صديقي'}!\n\n"
+        f"🚀 أرسل رابط SSO للنشر التلقائي.\n"
+        f"📂 أو اضغط الزر أدناه للدخول إلى لوحة GitHub.",
+        buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]],
+    )
+
+@client.on(events.NewMessage(pattern=r"^/cancel$"))
+async def cmd_cancel(event):
+    st = _state(event.sender_id)
+    st.pop("awaiting", None)
+    st.pop("current_file", None)
+    await event.reply("تم الإلغاء.", buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]])
+
+@client.on(events.CallbackQuery(pattern=r"^cancel_(\d+)$"))
+async def on_cancel_button(event):
+    tid = int(event.pattern_match.group(1))
+    await db.update_task(tid, status="cancelled")
+    await event.edit("🛑 **تم إرسال أمر الإلغاء...**", buttons=None)
+
+@client.on(events.CallbackQuery(pattern=r"^retry_(\d+)$"))
+async def on_retry_button(event):
+    tid = int(event.pattern_match.group(1))
+    await event.edit("🔄 **جاري إعادة المحاولة...**")
+    await db.update_task(tid, status="pending", error=None, started_at=None)
+    await event.edit("✅ **تمت الجدولة من جديد.**")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MAIN
