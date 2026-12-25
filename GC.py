@@ -3,9 +3,10 @@
 """
 Cloud Run Auto-Deploy Bot + GitHub Full Inline UI (Multi-Account + File Upload)
 ===============================================================================
-- منطق Cloud Run الأصلي محفوظ مع إصلاحات مرونة الخطوة الأولى.
-- GitHub: كل شيء بأزرار Inline، حفظ عدة حسابات، تبديل بينها.
-- التعديل: إرسال رسالة نصية أو ملف (Document) لاستبدال محتوى الملف في GitHub.
+- إصلاح شاشة Workspace Terms of Service (accounts.google.com/v3/signin/speedbump).
+- منطق Cloud Run محفوظ مع مرونة أكبر في الخطوة الأولى.
+- GitHub: أزرار Inline، حفظ عدة حسابات، تبديل بينها.
+- تعديل الملفات: رسالة نصية أو ملف (Document).
 """
 
 import asyncio
@@ -94,7 +95,7 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
-# TEMPLATES (Cloud Run)
+# TEMPLATES
 # ═══════════════════════════════════════════════════════════════════════════
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
@@ -452,7 +453,7 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (مع verify_page مرن)
+# FLOW CONTEXT (يتعرف على Workspace Terms)
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -489,10 +490,13 @@ class FlowContext:
         self.last_update = time.time()
 
     async def verify_page(self, expected_keywords: list, step_name: str):
-        """فحص مرن: ينتظر الانتقال بدلاً من الفشل الفوري"""
         for attempt in range(4):
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
+
+            # ✅ صفحة شروط Workspace → ليست خطأ
+            if "workspacetermsofservice" in url or "welcome to your new account" in content:
+                return
 
             if "accounts.google.com" in url:
                 if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
@@ -508,15 +512,51 @@ class FlowContext:
             logger.info(f"verify_page({step_name}) attempt {attempt+1}: URL={self.page.url}")
             await self.page.wait_for_timeout(8000)
 
-        raise PageMismatchError(f"ليس في صفحة ({step_name}) المتوقعة. URL={self.page.url}")
+        raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SSO STEPS
+# SSO STEPS (مع معالجة Workspace Terms)
 # ═══════════════════════════════════════════════════════════════════════════
+async def _accept_workspace_terms(flow: FlowContext) -> bool:
+    """يضغط على 'I understand' في صفحة Workspace Terms (داخل أي إطار)"""
+    for frame in flow.page.frames:
+        # جرّب عدة طرق للعثور على الزر
+        for selector in [
+            "text=I understand",
+            "button:has-text('I understand')",
+            "text=Agree",
+            "button:has-text('Accept')",
+        ]:
+            try:
+                btn = frame.locator(selector).first
+                if await btn.is_visible(timeout=1500):
+                    await btn.click()
+                    return True
+            except Exception:
+                continue
+    return False
+
 async def step1_welcome_screen(flow: FlowContext):
     await flow.update_status("⏳ **[1/9] فتح الرابط...**")
     await flow.page.wait_for_timeout(2000)
     await flow.verify_page(["cloudskillsboost", "console.cloud.google.com", "qwiklabs"], "الترحيب")
+
+    # ✅ إذا كنا في صفحة Workspace Terms
+    url = flow.page.url.lower()
+    content = (await flow.page.content()).lower()
+    if "workspacetermsofservice" in url or "welcome to your new account" in content:
+        await flow.update_status("📜 **[1/9] قبول شروط Workspace...**")
+        await asyncio.sleep(2)
+        clicked = await _accept_workspace_terms(flow)
+        if not clicked:
+            # جرّب Enter كخطة بديلة
+            try:
+                await flow.page.keyboard.press("Enter")
+            except Exception:
+                pass
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=30000)
+        await flow.page.wait_for_timeout(3000)
+
     await flow.update_status("👋 **[2/9] تجاوز الترحيب...**")
     try:
         await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=10000)
@@ -945,7 +985,6 @@ async def cb_gh_confirm_delete(event):
 # EDIT CONTENT HELPERS + TEXT + FILE HANDLERS
 # ═══════════════════════════════════════════════════════════════════════════
 async def _do_edit_content(event, content: str):
-    """تنفيذ التعديل الفعلي للملف عبر GitHub API"""
     uid = event.sender_id
     st = _state(uid)
     cf = st.pop("current_file", None)
@@ -977,11 +1016,9 @@ async def on_text(event):
     uid = event.sender_id
     st = _state(uid)
 
-    # 1) في وضع تعديل المحتوى
     if st.get("awaiting") == "edit_content":
         return await _do_edit_content(event, event.raw_text)
 
-    # 2) رابط SSO
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
@@ -1000,7 +1037,7 @@ async def on_file(event):
     st = _state(uid)
 
     if st.get("awaiting") != "edit_content":
-        return  # نتجاهل الملفات خارج وضع التعديل
+        return
 
     cf = st.get("current_file")
     if not cf:
