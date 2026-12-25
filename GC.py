@@ -3,10 +3,9 @@
 """
 Cloud Run Auto-Deploy Bot + GitHub Full Inline UI (Multi-Account + File Upload)
 ===============================================================================
-- إصلاح شاشة Workspace Terms of Service (accounts.google.com/v3/signin/speedbump).
-- منطق Cloud Run محفوظ مع مرونة أكبر في الخطوة الأولى.
-- GitHub: أزرار Inline، حفظ عدة حسابات، تبديل بينها.
-- تعديل الملفات: رسالة نصية أو ملف (Document).
+- إرسال VLESS فقط بالصيغة المطلوبة (بدون ملفات JSON/DarkTunnel).
+- حفظ حسابات GitHub دائماً مع إمكانية التبديل.
+- تعديل الملفات عبر رسالة أو ملف.
 """
 
 import asyncio
@@ -35,7 +34,6 @@ from urllib.parse import urlparse
 
 import aiohttp
 from telethon import TelegramClient, events, Button
-from telethon.tl.types import DocumentAttributeFilename
 from playwright.async_api import (
     async_playwright,
     TimeoutError as PlaywrightTimeoutError,
@@ -95,13 +93,22 @@ def setup_logger() -> logging.Logger:
 logger = setup_logger()
 
 # ═══════════════════════════════════════════════════════════════════════════
-# TEMPLATES
+# VLESS TEMPLATE (فقط) — يتم استبدال host برابط run.app
 # ═══════════════════════════════════════════════════════════════════════════
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_WS_PATH = "/Telegram/@AM2_D3/@AHMAD3214"
-VLESS_TEMPLATE = f"vless://{VLESS_UUID}@google.com:443?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none&host={{domain}}&type=ws&sni={{domain}}#%40AHMAD3214"
-JSON_TEMPLATE = r'''{"dns":{"fallbackStrategy":"disabledIfAnyMatch","hosts":{},"servers":[{"address":"tcp://8.8.8.8","fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],"queryStrategy":"UseIPv4"}]},"inbounds":[{"listen":"0.0.0.0","port":"1080","protocol":"dokodemo-door","settings":{"network":"tcp,udp","followRedirect":true},"tag":"tun-inbound"},{"listen":"127.0.0.1","port":"10808","protocol":"socks","settings":{"auth":"noauth","udp":true},"tag":"socks-inbound"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","proxySettings":{"tag":"AhMed","transportLayer":true},"settings":{"vnext":[{"address":"yt3.ggpht.com","port":443,"users":[{"encryption":"none","flow":"","id":"''' + VLESS_UUID + r'''","level":8}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"allowInsecure":true,"serverName":"yt3.ggpht.com"},"wsSettings":{"headers":{"Host":"__DOMAIN__"},"path":"''' + VLESS_WS_PATH + r'''"}},"tag":"VLESS"},{"domainStrategy":"AsIs","protocol":"http","settings":{"servers":[{"address":"57.144.120.4","port":8080}],"headers":{"Host":"yt3.ggpht.com:443","Proxy-Connection":"keep-alive","User-Agent":"FBAV/0.0","X-iorg-bsid":"@AM2_D3"}},"tag":"@AM2_D3"},{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],"policy":{"levels":{"8":{"connIdle":300,"downlinkOnly":1,"handshake":4,"uplinkOnly":1}}},"routing":{"domainStrategy":"AsIs","rules":[{"outboundTag":"direct","protocol":["dns"],"type":"field"},{"inboundTag":["tun-inbound","socks-inbound"],"outboundTag":"VLESS","type":"field"}]}}'''
-DARKTUNNEL_BASE_URI = "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoi2YXYrNin2YbZiiDYp9iz2YrYpyDZiCDYp9ir2YrYsSAiLCJ2bGVzc1R1bm5lbENvbmZpZyI6eyJ2MnJheUNvbmZpZyI6eyJob3N0IjoiYWx0MTMueXQzLmdncGh0LmNvbSIsInBvcnQiOjQ0MywidXVpZCI6ImFhYWExMTExLWJiYmItNGNjYy04ZGRkLWVlZWVmZmZmMDAwMCIsInNlcnZlck5hbWVJbmRpY2F0aW9uIjoiYWx0MTMueXQzLmdncGh0LmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTQxNDAwODYxMjEyMy5ldXJvcGUtd2VzdDEucnVuLmFwcCJ9LCJpbmplY3RDb25maWciOnsiZW5hYmxlZCI6dHJ1ZSwibW9kZSI6IlBST1hZIiwicHJveHlIb3N0IjoiMTU3LjI0MC45LjM5IiwicGF5bG9hZCI6IkNPTk5FQ1QgW2hvc3RdOltwb3J0XSBIVFRQLzEuMVtjcmxmXXgtY29ubmVjdGVkLXRvOiAzNC4xNDMuNzIuMltjcmxmXXByb3h5LWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl1jb25uZWN0aW9uOiBrZWVwLWFsaXZlW2NybGZddXNlci1hZ2VudDogRkJBVi8wLjAgW2NybGZdeC1pb3JnLWJzaWQ6IEBBTTJfRDNbY3JsZl1bY3JsZl0ifX19"
+
+VLESS_TEMPLATE = (
+    "vless://{uuid}@google.com:443"
+    "?security=tls"
+    "&sni=youtubei.googleapis.com"
+    "&allowInsecure=0"
+    "&type=ws"
+    "&host={host}"
+    "&path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214"
+    "&encryption=none"
+    "#%40AHMAD3214"
+)
 
 class AccountError(Exception): pass
 class GoogleVerifyError(Exception): pass
@@ -117,30 +124,6 @@ def extract_domain_from_service_url(s: str) -> str:
     s = (s or "").strip()
     if s.startswith(("http://", "https://")): return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
-
-def sanitize_filename(s: str) -> str:
-    return re.sub(r"[^a-z0-9.\-]+", "_", s.lower()).strip("_") or "config"
-
-def _b64_pad(s: str) -> str: return s + "=" * ((4 - len(s) % 4) % 4) if s else s
-
-def darktunnel_decode(uri: str) -> dict:
-    b64 = _b64_pad(uri.split("darktunnel://", 1)[1].strip())
-    return json.loads(base64.b64decode(b64.encode("utf-8")).decode("utf-8"))
-
-def darktunnel_encode(data: dict) -> str:
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
-
-def build_darktunnel_uri_with_host(new_host: str) -> str:
-    data = darktunnel_decode(DARKTUNNEL_BASE_URI)
-    stack = [data]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            if "wsHeaderHost" in cur: cur["wsHeaderHost"] = new_host
-            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
-        elif isinstance(cur, list): stack.extend(v for v in cur if isinstance(v, (dict, list)))
-    return darktunnel_encode(data)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DATABASE
@@ -453,7 +436,7 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
     except: pass
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT (يتعرف على Workspace Terms)
+# FLOW CONTEXT
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int):
@@ -494,7 +477,6 @@ class FlowContext:
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
 
-            # ✅ صفحة شروط Workspace → ليست خطأ
             if "workspacetermsofservice" in url or "welcome to your new account" in content:
                 return
 
@@ -515,12 +497,10 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SSO STEPS (مع معالجة Workspace Terms)
+# SSO STEPS
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
-    """يضغط على 'I understand' في صفحة Workspace Terms (داخل أي إطار)"""
     for frame in flow.page.frames:
-        # جرّب عدة طرق للعثور على الزر
         for selector in [
             "text=I understand",
             "button:has-text('I understand')",
@@ -541,7 +521,6 @@ async def step1_welcome_screen(flow: FlowContext):
     await flow.page.wait_for_timeout(2000)
     await flow.verify_page(["cloudskillsboost", "console.cloud.google.com", "qwiklabs"], "الترحيب")
 
-    # ✅ إذا كنا في صفحة Workspace Terms
     url = flow.page.url.lower()
     content = (await flow.page.content()).lower()
     if "workspacetermsofservice" in url or "welcome to your new account" in content:
@@ -549,11 +528,8 @@ async def step1_welcome_screen(flow: FlowContext):
         await asyncio.sleep(2)
         clicked = await _accept_workspace_terms(flow)
         if not clicked:
-            # جرّب Enter كخطة بديلة
-            try:
-                await flow.page.keyboard.press("Enter")
-            except Exception:
-                pass
+            try: await flow.page.keyboard.press("Enter")
+            except Exception: pass
         await flow.page.wait_for_load_state("domcontentloaded", timeout=30000)
         await flow.page.wait_for_timeout(3000)
 
@@ -611,6 +587,7 @@ async def step4_create_cloud_run(flow: FlowContext):
     await flow.page.goto(url, wait_until="domcontentloaded", timeout=60000)
     await flow.page.wait_for_timeout(10000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
+
     try:
         label = flow.page.get_by_text("Container Image URL").first
         await label.click()
@@ -618,17 +595,56 @@ async def step4_create_cloud_run(flow: FlowContext):
         await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=40)
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
-    await flow.page.wait_for_timeout(4000)
+
+    await flow.page.wait_for_timeout(8000)
+
+    instance_selected = False
     try:
-        await flow.page.get_by_role("radio", name="Allow public access").click()
-        await flow.page.get_by_role("radio", name="Instance-based").click()
-        try: await flow.page.get_by_role("button", name="Hide").click(timeout=2000)
-        except: pass
-        await flow.page.keyboard.press("End")
-        await flow.page.wait_for_timeout(2000)
+        radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
+        if await radio.is_visible(timeout=5000):
+            await radio.click()
+            instance_selected = True
+    except Exception:
+        pass
+    if not instance_selected:
+        try:
+            el = flow.page.get_by_text(re.compile("Instance-based", re.I)).first
+            if await el.is_visible(timeout=3000):
+                await el.click()
+                instance_selected = True
+        except Exception:
+            pass
+    if not instance_selected:
+        try:
+            billing = flow.page.get_by_text(re.compile("Billing", re.I)).first
+            if await billing.is_visible(timeout=3000):
+                await billing.click()
+                await flow.page.wait_for_timeout(2000)
+                radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
+                if await radio.is_visible(timeout=5000):
+                    await radio.click()
+                    instance_selected = True
+        except Exception:
+            pass
+    if not instance_selected:
+        logger.info("Instance-based غير متاح، سيتم التجاوز.")
+
+    try:
+        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=5000)
+    except Exception:
+        pass
+
+    try:
+        await flow.page.get_by_role("button", name="Hide").click(timeout=2000)
+    except Exception:
+        pass
+
+    await flow.page.keyboard.press("End")
+    await flow.page.wait_for_timeout(2000)
+    try:
         await flow.page.get_by_role("button", name="Create").click(force=True)
     except Exception as e:
-        raise Exception(f"فشل إعداد الخدمة: {e}")
+        raise Exception(f"فشل الضغط على Create: {e}")
 
 async def step5_get_deployed_url(flow: FlowContext) -> str:
     await flow.update_status(f"⏳ **[6/9] انتظار النشر...**\n📦 `{flow.project_id}`")
@@ -650,18 +666,15 @@ async def retry_step(flow: FlowContext, name: str, fn):
                 await asyncio.sleep(2)
     raise last
 
-async def send_outputs(chat_id: int, domain: str):
-    await client.send_message(chat_id, f"🔗 **VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`")
-    try:
-        bio = io.BytesIO(JSON_TEMPLATE.replace("__DOMAIN__", domain).encode("utf-8"))
-        bio.name = f"v2ray-{sanitize_filename(domain)}.json"
-        await client.send_file(chat_id, bio, force_document=True, attributes=[DocumentAttributeFilename(bio.name)], caption="📄 JSON")
-    except: pass
-    try:
-        bio = io.BytesIO(build_darktunnel_uri_with_host(domain).encode("utf-8"))
-        bio.name = f"زين و اسيا مجاني - {sanitize_filename(domain)}.dark"
-        await client.send_file(chat_id, bio, force_document=True, attributes=[DocumentAttributeFilename(bio.name)], caption="🌑 DarkTunnel")
-    except: pass
+# ═══════════════════════════════════════════════════════════════════════════
+# VLESS OUTPUT (فقط رابط واحد)
+# ═══════════════════════════════════════════════════════════════════════════
+async def send_vless_only(chat_id: int, host: str):
+    vless = VLESS_TEMPLATE.format(uuid=VLESS_UUID, host=host)
+    await client.send_message(
+        chat_id,
+        f"✅ **تم النشر!**\n\n`{vless}`",
+    )
 
 async def process_task(task: Dict[str, Any]):
     tid, chat_id, msg_id = task["id"], task["chat_id"], task["message_id"]
@@ -696,9 +709,10 @@ async def process_task(task: Dict[str, Any]):
             await retry_step(flow, "enable_api", step3_enable_api)
             await retry_step(flow, "create_run", step4_create_cloud_run)
             deploy_url = await retry_step(flow, "get_url", step5_get_deployed_url)
-            domain = extract_domain_from_service_url(deploy_url)
-            await flow.update_status(f"✅ **[9/9] تم النشر!**\n\n🌐 `{domain}`\n\n⏳ إرسال الملفات...", buttons=[])
-            await send_outputs(chat_id, domain)
+            host = extract_domain_from_service_url(deploy_url)
+
+            await flow.update_status(f"✅ **تم النشر!**\n\n🌐 `{host}`", buttons=[])
+            await send_vless_only(chat_id, host)
             await db.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
     except TaskCancelledError:
         logger.info(f"Task #{tid} cancelled.")
