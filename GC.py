@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — 6 Steps + No Screenshots + Country + Duration + Used URL Block
-===========================================================================================
-- 6 خطوات فقط.
-- بدون صور أثناء العمل، فقط رسالة نصية تتغير.
-- صورة + رسالة عند حدوث خطأ أو رابط مستخدم مسبقاً أو حساب محذوف.
-- عند النجاح: VLESS + مدة الاستغراق + الدولة.
-- منع إعادة استخدام رابط SSO مستخدم.
-- GitHub للأدمن فقط، حفظ الحسابات في ملف github_accounts.json + قاعدة البيانات.
+Cloud Run Auto-Deploy Bot + Admin Panel + VIP + Trial 7d + Ban + GitHub Admin Only
+====================================================================================
+- 6 خطوات SSO سريعة بدون صور أثناء العمل.
+- صورة + رسالة عند الخطأ / رابط مستخدم / حساب محذوف / خدمة موجودة.
+- VLESS + مدة + دولة عند النجاح.
+- GitHub للأدمن فقط + حفظ الحسابات في github_accounts.json.
+- لوحة Admin: مستخدمين البوت، حظر عبر ID، إعطاء VIP (7/30/90/365/مخصص)، تجربة 7 أيام تلقائية.
+- عند انتهاء الصلاحية: البوت يتوقف ويرسل رسالة للتواصل مع @DDarkNetConfigs_1.
 """
 
 import asyncio
@@ -29,7 +29,7 @@ import shutil
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -70,6 +70,9 @@ class Config:
     CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     GITHUB_CLIENT_ID = _env("GITHUB_CLIENT_ID", "")
+
+    TRIAL_DAYS = int(_env("TRIAL_DAYS", "7"))
+    SUPPORT_USERNAME = _env("SUPPORT_USERNAME", "@DDarkNetConfigs_1")
 
     @classmethod
     def ensure_dirs(cls):
@@ -145,6 +148,7 @@ class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
 class ServiceExistsError(Exception): pass
 class GitHubError(Exception): pass
+class AccessDeniedError(Exception): pass
 
 def extract_project_id(url: str) -> Optional[str]:
     m = re.search(r"(qwiklabs-gcp-[\w-]+)", url or "")
@@ -163,10 +167,9 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# JSON STORAGE (ملف حفظ حسابات GitHub)
+# JSON STORAGE (GitHub)
 # ═══════════════════════════════════════════════════════════════════════════
 class GitHubStore:
-    """يحفظ حسابات GitHub في ملف JSON: {user_id: [{login, token, linked_at, active}, ...]}"""
     def __init__(self, path: str):
         self.path = path
         self._lock = asyncio.Lock()
@@ -193,10 +196,6 @@ class GitHubStore:
         except Exception as e:
             logger.error(f"فشل حفظ {self.path}: {e}")
 
-    async def save(self):
-        async with self._lock:
-            self._save_sync()
-
     async def add_account(self, uid: int, login: str, token: str):
         async with self._lock:
             key = str(uid)
@@ -211,7 +210,6 @@ class GitHubStore:
                     "token": token,
                     "linked_at": datetime.utcnow().isoformat(),
                 })
-            # اجعله النشط
             for a in accounts:
                 a["active"] = (a["login"].lower() == login.lower())
             self._save_sync()
@@ -222,8 +220,7 @@ class GitHubStore:
     async def get_active(self, uid: int) -> Optional[Dict[str, Any]]:
         accs = self._data.get(str(uid), [])
         if not accs: return None
-        active = next((a for a in accs if a.get("active")), accs[-1])
-        return active
+        return next((a for a in accs if a.get("active")), accs[-1])
 
     async def set_active(self, uid: int, login: str):
         async with self._lock:
@@ -267,8 +264,12 @@ class Database:
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY,
-                    username TEXT, first_name TEXT, joined_at TEXT,
-                    is_blocked INTEGER DEFAULT 0
+                    username TEXT,
+                    first_name TEXT,
+                    joined_at TEXT,
+                    is_blocked INTEGER DEFAULT 0,
+                    vip_until TEXT,
+                    trial_granted INTEGER DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -287,22 +288,105 @@ class Database:
             """)
             try: c.execute("ALTER TABLE tasks ADD COLUMN message_id INTEGER")
             except: pass
+            try: c.execute("ALTER TABLE users ADD COLUMN vip_until TEXT")
+            except: pass
+            try: c.execute("ALTER TABLE users ADD COLUMN trial_granted INTEGER DEFAULT 0")
+            except: pass
 
-    async def add_user(self, uid, uname, fname):
+    # ---------------- Users & Access ----------------
+    async def add_user(self, uid, uname, fname) -> bool:
+        """يعيد True إذا كان المستخدم جديداً"""
         async with self._lock:
             with self._tx() as c:
-                c.execute(
-                    "INSERT INTO users (user_id,username,first_name,joined_at) VALUES (?,?,?,?) "
-                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",
-                    (uid, uname, fname, datetime.utcnow().isoformat())
-                )
+                row = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
+                is_new = row is None
+                if is_new:
+                    now = datetime.utcnow()
+                    trial_end = now + timedelta(days=Config.TRIAL_DAYS)
+                    c.execute(
+                        "INSERT INTO users (user_id,username,first_name,joined_at,is_blocked,vip_until,trial_granted) "
+                        "VALUES (?,?,?,?,0,?,1)",
+                        (uid, uname, fname, now.isoformat(), trial_end.isoformat())
+                    )
+                else:
+                    c.execute("UPDATE users SET username=? WHERE user_id=?", (uname, uid))
+                return is_new
 
-    async def is_blocked(self, uid):
+    async def is_blocked(self, uid) -> bool:
         async with self._lock:
             with self._tx() as c:
                 r = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
                 return bool(r[0]) if r else False
 
+    async def set_blocked(self, uid: int, blocked: bool) -> bool:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
+                if not r: return False
+                c.execute("UPDATE users SET is_blocked=? WHERE user_id=?", (1 if blocked else 0, uid))
+                return True
+
+    async def get_access(self, uid: int) -> Dict[str, Any]:
+        """يعيد حالة الوصول: has_access, reason, vip_until, is_blocked"""
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT is_blocked, vip_until, joined_at FROM users WHERE user_id=?", (uid,)).fetchone()
+                if not r:
+                    return {"has_access": False, "reason": "no_user", "vip_until": None, "is_blocked": False}
+                if r["is_blocked"]:
+                    return {"has_access": False, "reason": "blocked", "vip_until": r["vip_until"], "is_blocked": True}
+                vu = r["vip_until"]
+                if vu:
+                    try:
+                        dt = datetime.fromisoformat(vu)
+                        if dt > datetime.utcnow():
+                            return {"has_access": True, "reason": "vip", "vip_until": vu, "is_blocked": False}
+                    except Exception:
+                        pass
+                return {"has_access": False, "reason": "expired", "vip_until": vu, "is_blocked": False}
+
+    async def grant_vip(self, uid: int, days: int) -> Optional[str]:
+        """يمنح VIP لعدد أيام ويعيد تاريخ الانتهاء"""
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT user_id, vip_until FROM users WHERE user_id=?", (uid,)).fetchone()
+                if not r: return None
+                now = datetime.utcnow()
+                base = now
+                if r["vip_until"]:
+                    try:
+                        old = datetime.fromisoformat(r["vip_until"])
+                        if old > now:
+                            base = old
+                    except Exception:
+                        pass
+                new_until = base + timedelta(days=days)
+                c.execute("UPDATE users SET vip_until=? WHERE user_id=?", (new_until.isoformat(), uid))
+                return new_until.isoformat()
+
+    async def revoke_vip(self, uid: int) -> bool:
+        async with self._lock:
+            with self._tx() as c:
+                r = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
+                if not r: return False
+                c.execute("UPDATE users SET vip_until=? WHERE user_id=?", (datetime.utcnow().isoformat(), uid))
+                return True
+
+    async def list_users(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        async with self._lock:
+            with self._tx() as c:
+                rows = c.execute(
+                    "SELECT user_id, username, first_name, joined_at, is_blocked, vip_until FROM users "
+                    "ORDER BY joined_at DESC LIMIT ? OFFSET ?", (limit, offset)
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+    async def count_users(self) -> int:
+        async with self._lock:
+            with self._tx() as c:
+                return c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+    # ---------------- Tasks ----------------
     async def create_task(self, uid, chat_id, msg_id, url):
         async with self._lock:
             with self._tx() as c:
@@ -347,6 +431,7 @@ class Database:
             with self._tx() as c:
                 return c.execute("UPDATE tasks SET status='pending', started_at=NULL WHERE status='processing'").rowcount
 
+    # ---------------- Used URLs ----------------
     async def is_url_used(self, url: str) -> bool:
         async with self._lock:
             with self._tx() as c:
@@ -485,12 +570,11 @@ async def github_device_flow_poll(chat_id, msg_id, device_code, interval, expire
             try:
                 login = json.loads(urllib.request.urlopen(req2, timeout=15).read()).get("login", "unknown")
             except Exception: pass
-            # حفظ في الملف + قاعدة البيانات
             await gh_store.add_account(chat_id, login, token)
             try:
                 await client.edit_message(
                     chat_id, msg_id,
-                    f"✅ تم الربط! الحساب: `{login}`\n💾 تم حفظه في `github_accounts.json`",
+                    f"✅ تم الربط! الحساب: `{login}`\n💾 محفوظ في `github_accounts.json`",
                     buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]],
                 )
             except Exception: pass
@@ -555,9 +639,8 @@ class FlowContext:
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
 
-            # ✅ اكتشاف الحساب المحذوف / شاشة إدخال البريد
             if "accounts.google.com/v3/signin/identifier" in url or "accounts.google.com/signin/v2/identifier" in url:
-                raise AccountDeletedError("الحساب محذوف أو غير موجود. الرابط لا يحتوي على جلسة صالحة.")
+                raise AccountDeletedError("الحساب محذوف أو غير موجود.")
 
             if "workspacetermsofservice" in url or "welcome to your new account" in content:
                 return
@@ -761,6 +844,24 @@ async def send_result(chat_id: int, host: str, duration: float):
     )
 
 # ═══════════════════════════════════════════════════════════════════════════
+# ACCESS MESSAGES
+# ═══════════════════════════════════════════════════════════════════════════
+def expired_message() -> str:
+    return (
+        f"⛔ **انتهت صلاحية استخدامك للبوت.**\n\n"
+        f"للاستمرار في استخدام البوت، يرجى التواصل مع:\n"
+        f"👤 {Config.SUPPORT_USERNAME}\n\n"
+        f"💡 يمكنك الاشتراك في باقة VIP والحصول على صلاحية استخدام."
+    )
+
+def blocked_message() -> str:
+    return (
+        f"🚫 **أنت محظور من استخدام البوت.**\n\n"
+        f"إذا كنت تعتقد أن هذا خطأ، تواصل مع:\n"
+        f"👤 {Config.SUPPORT_USERNAME}"
+    )
+
+# ═══════════════════════════════════════════════════════════════════════════
 # PROCESS TASK
 # ═══════════════════════════════════════════════════════════════════════════
 async def process_task(task: Dict[str, Any]):
@@ -779,9 +880,7 @@ async def process_task(task: Dict[str, Any]):
         await client.edit_message(chat_id, msg_id, "⚠️ هذا الرابط مستخدم من قبل!")
         await client.send_message(
             chat_id,
-            f"🚫 **الرابط مستخدم من قبل!**\n\n"
-            f"📦 `{project}`\n\n"
-            f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
+            f"🚫 **الرابط مستخدم من قبل!**\n\n📦 `{project}`\n\nلا يمكن إعادة النشر على نفس المشروع.",
         )
         await db.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
         return
@@ -825,27 +924,18 @@ async def process_task(task: Dict[str, Any]):
         logger.info(f"Task #{tid} cancelled.")
         if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
     except AccountDeletedError as ade:
-        logger.warning(f"Task #{tid} account deleted: {ade}")
         if flow:
             await flow.send_error_photo(
-                f"🚫 **الحساب محذوف أو غير موجود!**\n\n"
-                f"📦 المشروع: `{project}`\n"
-                f"🔍 السبب: {str(ade)}\n\n"
-                f"💡 الرابط يحتوي على جلسة منتهية أو حساب محذوف. اطلب رابط SSO جديد."
+                f"🚫 **الحساب محذوف أو غير موجود!**\n\n📦 المشروع: `{project}`\n🔍 السبب: {str(ade)}"
             )
         await db.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
-        logger.warning(f"Task #{tid} service exists: {see}")
         if flow:
             await flow.send_error_photo(
-                f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
-                f"📦 المشروع: `{project}`\n"
-                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع.\n\n"
-                f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر."
+                f"⚠️ **الخدمة موجودة مسبقاً!**\n\n📦 المشروع: `{project}`\n🚫 توجد خدمة Cloud Run بنفس الاسم."
             )
         await db.update_task(tid, status="failed", error="service_exists", finished_at=datetime.utcnow().isoformat())
     except PageMismatchError as pme:
-        logger.warning(f"Task #{tid} mismatch: {pme}")
         if flow: await flow.send_error_photo(f"🚫 **صفحة غير متوقعة:**\n{str(pme)[:300]}")
         await db.update_task(tid, status="failed", error="page_mismatch", finished_at=datetime.utcnow().isoformat())
     except GoogleVerifyError as gve:
@@ -883,11 +973,11 @@ async def is_admin(uid: int) -> bool:
         return uid in Config.ADMIN_IDS
     async with db._lock:
         with db._tx() as c:
-            row = c.execute("SELECT user_id FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
+            row = c.execute("SELECT user_id FROM users ORDER BY joined_at ASC LIMIT 1").fetchone()
             return row is not None and row["user_id"] == uid
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GITHUB UI (للأدمن فقط) — يقرأ من gh_store (JSON)
+# GITHUB UI (للأدمن فقط)
 # ═══════════════════════════════════════════════════════════════════════════
 _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
@@ -923,15 +1013,179 @@ async def render_github_home(event_or_uid, edit: bool = True):
         buttons.append([Button.inline("➕ إضافة حساب", data=b"gh_link"),
                         Button.inline("🔄 تبديل", data=b"gh_switch")])
         buttons.append([Button.inline("❌ فصل النشط", data=b"gh_unlink_active")])
+        buttons.append([Button.inline("🔙 رجوع للوحة الأدمن", data=b"adm_menu")])
     else:
         buttons.append([Button.inline("➕ ربط GitHub", data=b"gh_link")])
         if accounts: buttons.append([Button.inline("🔄 تبديل", data=b"gh_switch")])
+        buttons.append([Button.inline("🔙 رجوع للوحة الأدمن", data=b"adm_menu")])
     text = "\n".join(lines)
     if edit and hasattr(event_or_uid, "edit"):
         try: return await event_or_uid.edit(text, buttons=buttons)
         except: pass
     await client.send_message(chat_id, text, buttons=buttons)
 
+# ═══════════════════════════════════════════════════════════════════════════
+# ADMIN PANEL UI
+# ═══════════════════════════════════════════════════════════════════════════
+async def render_admin_home(event_or_uid, edit: bool = True):
+    if hasattr(event_or_uid, "sender_id"):
+        uid, chat_id = event_or_uid.sender_id, event_or_uid.chat_id
+    else:
+        uid = chat_id = event_or_uid
+    if not await is_admin(uid):
+        if hasattr(event_or_uid, "answer"):
+            return await event_or_uid.answer("للمشرف فقط.", alert=True)
+        return await client.send_message(chat_id, "🚫 للمشرف فقط.")
+
+    total = await db.count_users()
+    text = (
+        f"👑 **لوحة الأدمن**\n\n"
+        f"👥 إجمالي المستخدمين: **{total}**\n"
+        f"🆓 تجربة مجانية: **{Config.TRIAL_DAYS} أيام**\n"
+        f"💬 الدعم: {Config.SUPPORT_USERNAME}\n\n"
+        f"اختر إجراءً:"
+    )
+    buttons = [
+        [Button.inline("👥 مستخدمين البوت", data=b"adm_users_0")],
+        [Button.inline("🚫 حظر مستخدم عبر ID", data=b"adm_ban"), Button.inline("✅ إلغاء حظر", data=b"adm_unban")],
+        [Button.inline("⭐ إعطاء VIP", data=b"adm_vip"), Button.inline("❌ سحب VIP", data=b"adm_revoke")],
+        [Button.inline("📂 لوحة GitHub", data=b"gh_menu")],
+    ]
+    if edit and hasattr(event_or_uid, "edit"):
+        try: return await event_or_uid.edit(text, buttons=buttons)
+        except: pass
+    await client.send_message(chat_id, text, buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"adm_menu"))
+async def cb_adm_menu(event):
+    await event.answer()
+    await render_admin_home(event, edit=True)
+
+@client.on(events.CallbackQuery(pattern=r"^adm_users_(\d+)$"))
+async def cb_adm_users(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    offset = int(event.pattern_match.group(1))
+    limit = 10
+    users = await db.list_users(limit=limit, offset=offset)
+    total = await db.count_users()
+    if not users:
+        return await event.edit("لا مستخدمين.", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
+    lines = [f"👥 **المستخدمين ({total})** — صفحة {offset//limit + 1}\n"]
+    for u in users:
+        status = "🚫 محظور" if u["is_blocked"] else "✅ نشط"
+        vip = u["vip_until"]
+        vip_str = "—"
+        if vip:
+            try:
+                dt = datetime.fromisoformat(vip)
+                if dt > datetime.utcnow():
+                    days_left = (dt - datetime.utcnow()).days
+                    vip_str = f"⭐ {days_left}ي متبقي"
+                else:
+                    vip_str = "⛔ منتهي"
+            except Exception:
+                vip_str = "—"
+        uname = f"@{u['username']}" if u["username"] else "—"
+        lines.append(
+            f"🆔 `{u['user_id']}` | {uname}\n"
+            f"   👤 {u['first_name'] or '—'} | {status} | {vip_str}"
+        )
+    buttons = []
+    nav = []
+    if offset > 0:
+        nav.append(Button.inline("⬅️ السابق", data=f"adm_users_{offset-limit}".encode()))
+    if offset + limit < total:
+        nav.append(Button.inline("التالي ➡️", data=f"adm_users_{offset+limit}".encode()))
+    if nav: buttons.append(nav)
+    buttons.append([Button.inline("🔄 تحديث", data=f"adm_users_{offset}".encode())])
+    buttons.append([Button.inline("🔙 رجوع", data=b"adm_menu")])
+    await event.edit("\n".join(lines), buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"adm_ban"))
+async def cb_adm_ban(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_ban_id"
+    await event.edit(
+        "🚫 **أرسل ID المستخدم للحظر:**\n\nأو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"adm_unban"))
+async def cb_adm_unban(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_unban_id"
+    await event.edit(
+        "✅ **أرسل ID المستخدم لإلغاء الحظر:**\n\nأو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"adm_vip"))
+async def cb_adm_vip(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_vip_id"
+    await event.edit(
+        "⭐ **أرسل ID المستخدم لمنحه VIP:**\n\nأو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"adm_revoke"))
+async def cb_adm_revoke(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    _state(event.sender_id)["awaiting"] = "adm_revoke_id"
+    await event.edit(
+        "❌ **أرسل ID المستخدم لسحب VIP:**\n\nأو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"adm_cancel"))
+async def cb_adm_cancel(event):
+    uid = event.sender_id
+    _state(uid).pop("awaiting", None)
+    _state(uid).pop("adm_target", None)
+    await event.answer("أُلغي.")
+    await render_admin_home(event, edit=True)
+
+@client.on(events.CallbackQuery(pattern=r"^adm_vip_days_(\d+)$"))
+async def cb_adm_vip_days(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    days = int(event.pattern_match.group(1))
+    uid = event.sender_id
+    target = _state(uid).pop("adm_target", None)
+    _state(uid).pop("awaiting", None)
+    if not target:
+        return await event.answer("انتهت الصلاحية.", alert=True)
+    new_until = await db.grant_vip(target, days)
+    if not new_until:
+        return await event.edit(f"❌ المستخدم `{target}` غير موجود في البوت.", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
+    try:
+        await client.send_message(target, f"🎉 تم منحك VIP لمدة **{days} يوم**!\n⏳ ينتهي: `{new_until}`")
+    except Exception:
+        pass
+    await event.edit(
+        f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`",
+        buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"adm_vip_custom"))
+async def cb_adm_vip_custom(event):
+    if not await is_admin(event.sender_id):
+        return await event.answer("للمشرف فقط.", alert=True)
+    uid = event.sender_id
+    _state(uid)["awaiting"] = "adm_vip_custom_days"
+    await event.edit(
+        "✏️ **أرسل عدد الأيام:**\n\nأو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"adm_cancel")]],
+    )
+
+# ═══════════════════════════════════════════════════════════════════════════
+# GITHUB UI
+# ═══════════════════════════════════════════════════════════════════════════
 @client.on(events.CallbackQuery(data=b"gh_menu"))
 async def cb_gh_menu(event):
     await event.answer()
@@ -1130,9 +1384,7 @@ async def cb_gh_edit(event):
     _state(uid)["awaiting"] = "edit_content"
     await event.edit(
         f"✏️ **أرسل المحتوى الجديد** لـ `{cf['repo']}/{cf['path']}`\n\n"
-        f"• رسالة نصية → تُحفظ كما هي\n"
-        f"• ملف (Document) → يُرفع كاستبدال كامل\n\n"
-        f"أو /cancel للإلغاء.",
+        f"• رسالة نصية → تُحفظ\n• ملف (Document) → يُرفع\n\nأو /cancel للإلغاء.",
         buttons=[[Button.inline("❌ إلغاء", data=b"gh_cancel_await")]],
     )
 
@@ -1170,7 +1422,7 @@ async def cb_gh_confirm_delete(event):
     await event.edit(f"🗑️ حُذف `{cf['repo']}/{cf['path']}`.", buttons=[[Button.inline("🏠 الرئيسية", data=b"gh_menu")]])
 
 # ═══════════════════════════════════════════════════════════════════════════
-# EDIT CONTENT HELPERS + TEXT + FILE HANDLERS
+# EDIT CONTENT + ADMIN INPUTS + TEXT + FILE HANDLERS
 # ═══════════════════════════════════════════════════════════════════════════
 async def _do_edit_content(event, content: str):
     uid = event.sender_id
@@ -1180,23 +1432,17 @@ async def _do_edit_content(event, content: str):
     cf = st.pop("current_file", None)
     st.pop("awaiting", None)
     if not cf:
-        return await event.reply("❌ انتهت صلاحية التعديل. أعد فتح الملف.")
+        return await event.reply("❌ انتهت صلاحية التعديل.")
     acc = await _require_active(uid)
     if not acc:
         return await event.reply("❌ اربط حساب GitHub أولاً.")
     gh = GitHubClient(acc["access_token"])
     owner, repo = cf["repo"].split("/", 1)
     try:
-        await gh.put_file(
-            owner, repo, cf["path"], content,
-            f"Edit {cf['path']} via bot", sha=cf["sha"]
-        )
+        await gh.put_file(owner, repo, cf["path"], content, f"Edit {cf['path']} via bot", sha=cf["sha"])
         await event.reply(
             f"✅ **تم تحديث الملف!**\n`{cf['repo']}/{cf['path']}`\n📦 {len(content)} حرف",
-            buttons=[
-                [Button.inline("📂 العودة", data=b"gh_back_to_dir"),
-                 Button.inline("🏠 الرئيسية", data=b"gh_menu")],
-            ],
+            buttons=[[Button.inline("📂 العودة", data=b"gh_back_to_dir"), Button.inline("🏠 الرئيسية", data=b"gh_menu")]],
         )
     except GitHubError as e:
         await event.reply(f"❌ فشل التحديث: {e}")
@@ -1206,9 +1452,66 @@ async def on_text(event):
     uid = event.sender_id
     st = _state(uid)
 
+    # 1) انتظار محتوى ملف (GitHub edit)
     if st.get("awaiting") == "edit_content":
         return await _do_edit_content(event, event.raw_text)
 
+    # 2) انتظارات لوحة الأدمن
+    awaiting = st.get("awaiting")
+    if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
+        txt = event.raw_text.strip()
+        if not txt.isdigit():
+            return await event.reply("❌ ID يجب أن يكون رقماً. أعد المحاولة أو /cancel")
+        target = int(txt)
+        st.pop("awaiting", None)
+        if awaiting == "adm_ban_id":
+            ok = await db.set_blocked(target, True)
+            return await event.reply(
+                f"🚫 {'تم حظر' if ok else 'المستخدم غير موجود:'} `{target}`",
+                buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+            )
+        if awaiting == "adm_unban_id":
+            ok = await db.set_blocked(target, False)
+            return await event.reply(
+                f"✅ {'تم إلغاء حظر' if ok else 'المستخدم غير موجود:'} `{target}`",
+                buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+            )
+        if awaiting == "adm_vip_id":
+            st["adm_target"] = target
+            buttons = [
+                [Button.inline("7 أيام", data=b"adm_vip_days_7"), Button.inline("30 يوم", data=b"adm_vip_days_30")],
+                [Button.inline("90 يوم", data=b"adm_vip_days_90"), Button.inline("365 يوم", data=b"adm_vip_days_365")],
+                [Button.inline("✏️ أيام مخصصة", data=b"adm_vip_custom"), Button.inline("❌ إلغاء", data=b"adm_cancel")],
+            ]
+            return await event.reply(f"⭐ اختر المدة لـ `{target}`:", buttons=buttons)
+        if awaiting == "adm_revoke_id":
+            ok = await db.revoke_vip(target)
+            return await event.reply(
+                f"❌ {'تم سحب VIP من' if ok else 'المستخدم غير موجود:'} `{target}`",
+                buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+            )
+    if awaiting == "adm_vip_custom_days":
+        txt = event.raw_text.strip()
+        if not txt.isdigit() or int(txt) <= 0:
+            return await event.reply("❌ أرسل عدد أيام صحيحاً. أو /cancel")
+        days = int(txt)
+        target = st.pop("adm_target", None)
+        st.pop("awaiting", None)
+        if not target:
+            return await event.reply("انتهت الصلاحية.")
+        new_until = await db.grant_vip(target, days)
+        if not new_until:
+            return await event.reply(f"❌ `{target}` غير موجود.")
+        try:
+            await client.send_message(target, f"🎉 تم منحك VIP لمدة **{days} يوم**!\n⏳ ينتهي: `{new_until}`")
+        except Exception:
+            pass
+        return await event.reply(
+            f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`",
+            buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
+        )
+
+    # 3) رابط SSO
     sso = None
     for token in event.raw_text.strip().split():
         if extract_project_id(token):
@@ -1216,15 +1519,24 @@ async def on_text(event):
     if not sso: return
     u = await event.get_sender()
     await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
-    if await db.is_blocked(u.id): return await event.reply("🚫 محظور.")
-    if await db.has_active_task(u.id): return await event.reply("⏳ مهمة قيد المعالجة.")
+
+    # فحص الحظر
+    if await db.is_blocked(u.id):
+        return await event.reply(blocked_message())
+
+    # فحص الوصول (VIP/تجربة)
+    access = await db.get_access(u.id)
+    if not access["has_access"]:
+        return await event.reply(expired_message())
+
+    if await db.has_active_task(u.id):
+        return await event.reply("⏳ مهمة قيد المعالجة.")
 
     if await db.is_url_used(sso):
-        await event.reply(
+        return await event.reply(
             f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`\n\n"
             f"لا يمكن إعادة النشر على نفس المشروع. أرسل رابط SSO جديد.",
         )
-        return
 
     msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n⏳ البدء...")
     await db.create_task(u.id, event.chat_id, msg.id, sso)
@@ -1244,9 +1556,7 @@ async def on_file(event):
     if file_size > 1024 * 1024:
         st.pop("awaiting", None)
         st.pop("current_file", None)
-        return await event.reply(
-            f"❌ الملف كبير جداً ({file_size // 1024} KB).\nحد Contents API هو 1MB."
-        )
+        return await event.reply(f"❌ الملف كبير جداً ({file_size // 1024} KB). حد 1MB.")
     try:
         raw = await event.download_media(bytes)
         content = raw.decode("utf-8", errors="replace")
@@ -1261,23 +1571,51 @@ async def on_file(event):
 @client.on(events.NewMessage(pattern=r"^/start$"))
 async def cmd_start(event):
     u = await event.get_sender()
-    await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+    is_new = await db.add_user(u.id, getattr(u, "username", None), getattr(u, "first_name", None))
+
+    if await db.is_blocked(u.id):
+        return await event.respond(blocked_message())
+
+    access = await db.get_access(u.id)
+    admin = await is_admin(u.id)
 
     buttons = []
-    if await is_admin(u.id):
-        buttons = [[Button.inline("📂 لوحة GitHub (أدمن)", data=b"gh_menu")]]
+    if admin:
+        buttons.append([Button.inline("👑 لوحة الأدمن", data=b"adm_menu")])
+    if not access["has_access"] and not admin:
+        # منتهي الصلاحية
+        await event.respond(expired_message())
+        return
+
+    if access["reason"] == "vip" and access["vip_until"]:
+        try:
+            dt = datetime.fromisoformat(access["vip_until"])
+            days_left = max((dt - datetime.utcnow()).days, 0)
+            status_line = f"⭐ **VIP** — متبقي {days_left} يوم"
+        except Exception:
+            status_line = "⭐ **VIP**"
+    else:
+        status_line = "🆓 **تجربة مجانية**"
+
+    welcome_extra = ""
+    if is_new:
+        welcome_extra = f"\n🎁 حصلت على تجربة مجانية لمدة **{Config.TRIAL_DAYS} أيام**!\n"
 
     await event.respond(
-        f"👋 أهلاً {u.first_name or 'صديقي'}!\nأرسل رابط SSO للنشر التلقائي.",
+        f"👋 أهلاً {u.first_name or 'صديقي'}!\n{welcome_extra}\n"
+        f"📊 حالتك: {status_line}\n\n"
+        f"🚀 أرسل رابط SSO للنشر التلقائي.",
         buttons=buttons if buttons else None,
     )
 
 @client.on(events.NewMessage(pattern=r"^/cancel$"))
 async def cmd_cancel(event):
     st = _state(event.sender_id)
-    st.pop("awaiting", None); st.pop("current_file", None)
+    st.pop("awaiting", None)
+    st.pop("current_file", None)
+    st.pop("adm_target", None)
     if await is_admin(event.sender_id):
-        await event.reply("أُلغي.", buttons=[[Button.inline("📂 لوحة GitHub", data=b"gh_menu")]])
+        await event.reply("أُلغي.", buttons=[[Button.inline("👑 لوحة الأدمن", data=b"adm_menu")]])
     else:
         await event.reply("أُلغي.")
 
@@ -1300,6 +1638,7 @@ async def main():
     logger.info("✅ Bot online")
     logger.info(f"💾 GitHub accounts file: {Config.GITHUB_ACCOUNTS_FILE}")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
+    logger.info(f"🎁 Trial = {Config.TRIAL_DAYS} days | Support = {Config.SUPPORT_USERNAME}")
     workers = [asyncio.create_task(worker())]
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
