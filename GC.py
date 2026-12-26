@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Full + Video Buttons (InputDocument)
-================================================================
-- حفظ الفيديوهات والأزرار في bot_info.txt (doc_id + access_hash).
-- زر "🎬 شرح تركيب VLESS على VPN" بعد رسالة VLESS.
-- زر "📚 شروحات استخدام البوت" لكل المستخدمين (قائمة فيديوهات).
-- لوحة أدمن: 🧩 قائمة أزرار (إضافة/تغيير/حذف فيديوهات VLESS و SSO).
-- إصلاح مشكل Failed to convert: استخدام InputDocument.
-- كل الميزات السابقة: 6 خطوات، دعوات، VIP، حظر، تجربة، GitHub، بث، bot_info.txt.
+Cloud Run Auto-Deploy Bot — Containers Edition
+===============================================
+- لكل مستخدم حاويات Docker خاصة (إضافة/اختيار/حذف).
+- حفظ الحاويات في bot_info.txt (قسم CONTAINERS).
+- عند إرسال SSO: اختيار الحاوية تلقائياً أو عبر أزرار.
+- تسريع الخطوات الست.
+- كل الميزات السابقة: دعوات، VIP، حظر، تجربة، GitHub، بث، فيديوهات.
 """
 
 import asyncio
@@ -68,7 +67,7 @@ class Config:
     LOG_DIR        = str(Path("logs").absolute())
 
     HEADLESS     = (_env("HEADLESS", "true") or "true").lower() in ("1", "true", "yes")
-    CLOUD_RUN_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
+    DEFAULT_IMAGE = _env("CLOUD_RUN_IMAGE", "docker.io/ajndjd2/ahmed-vip1")
 
     GITHUB_CLIENT_ID = _env("GITHUB_CLIENT_ID", "")
 
@@ -183,7 +182,7 @@ def country_from_region(region: str) -> str:
     return REGION_COUNTRY.get(region, region or "غير معروف")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# BOT INFO TXT STORAGE (مع أزرار الفيديوهات)
+# BOT INFO TXT STORAGE (مع CONTAINERS)
 # ═══════════════════════════════════════════════════════════════════════════
 class BotInfoStore:
     def __init__(self, path: str):
@@ -194,8 +193,9 @@ class BotInfoStore:
         self.tasks: List[Dict[str, Any]] = []
         self.used_urls: List[Dict[str, Any]] = []
         self.referrals: List[Dict[str, Any]] = []
-        # الأزرار: key -> {"doc_id": "...", "access_hash": "...", "title": "...", "description": "..."}
         self.buttons: Dict[str, Dict[str, str]] = {}
+        # الحاويات: uid -> {"default": id, "items": [{"id": "...", "name": "...", "image": "..."}]}
+        self.containers: Dict[str, Dict[str, Any]] = {}
         self._load()
 
     def _safe(self, v: Any) -> str:
@@ -269,7 +269,16 @@ class BotInfoStore:
                                 "title": title or key,
                                 "description": desc or "",
                             }
-            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} GitHub، {len(self.referrals)} إحالة، {len(self.buttons)} فيديو")
+                    elif section == "CONTAINERS":
+                        while len(parts) < 4: parts.append("")
+                        uid, cid, cname, image = parts[:4]
+                        if not uid or not cid: continue
+                        c = self.containers.setdefault(uid, {"default": None, "items": []})
+                        if cid == "DEFAULT":
+                            c["default"] = {"cid": cid, "name": cname, "image": image}
+                        else:
+                            c["items"].append({"cid": cid, "name": cname, "image": image})
+            logger.info(f"📥 استيراد: {len(self.users)} مستخدم، {sum(len(v) for v in self.github.values())} GitHub، {len(self.referrals)} إحالة، {len(self.buttons)} فيديو، {len(self.containers)} حاويات")
         except Exception as e:
             logger.warning(f"فشل تحميل {self.path}: {e}")
 
@@ -327,6 +336,21 @@ class BotInfoStore:
                         self._safe(meta.get("title", k)),
                         self._safe(meta.get("description", "")),
                     ]) + "\n")
+                f.write("=== CONTAINERS ===\n")
+                for uid, c in self.containers.items():
+                    if c.get("default"):
+                        d = c["default"]
+                        f.write("|".join([
+                            self._safe(uid), self._safe(d.get("cid", "default")),
+                            self._safe(d.get("name", "default")),
+                            self._safe(d.get("image", "")),
+                        ]) + "\n")
+                    for it in c.get("items", []):
+                        f.write("|".join([
+                            self._safe(uid), self._safe(it.get("cid", "")),
+                            self._safe(it.get("name", "")),
+                            self._safe(it.get("image", "")),
+                        ]) + "\n")
             os.replace(tmp, self.path)
         except Exception as e:
             logger.error(f"فشل حفظ {self.path}: {e}")
@@ -447,7 +471,7 @@ class BotInfoStore:
             self.github[key] = accs
             self._save_sync()
 
-    async def add_task(self, uid, chat_id, msg_id, url):
+    async def add_task(self, uid, chat_id, msg_id, url, image=None):
         async with self._lock:
             new_id = (max([t.get("id") or 0 for t in self.tasks]) if self.tasks else 0) + 1
             now = datetime.utcnow().isoformat()
@@ -455,6 +479,7 @@ class BotInfoStore:
                 "id": new_id, "user_id": uid, "chat_id": chat_id, "message_id": msg_id,
                 "sso_url": url, "status": "pending", "project_id": "", "deploy_url": "",
                 "error": "", "created_at": now, "started_at": "", "finished_at": "",
+                "image": image or "",
             })
             self._save_sync()
             return new_id
@@ -522,6 +547,7 @@ class BotInfoStore:
             shutil.copy2(path, self.path)
             self.users.clear(); self.github.clear(); self.tasks.clear()
             self.used_urls.clear(); self.referrals.clear(); self.buttons.clear()
+            self.containers.clear()
             self._load()
             return {
                 "users": len(self.users),
@@ -530,6 +556,7 @@ class BotInfoStore:
                 "used_urls": len(self.used_urls),
                 "referrals": len(self.referrals),
                 "buttons": len(self.buttons),
+                "containers": len(self.containers),
             }
 
     async def record_referral(self, new_uid: int, inviter_uid: int) -> bool:
@@ -566,7 +593,7 @@ class BotInfoStore:
     async def count_invites_by(self, inviter_uid: int) -> int:
         return sum(1 for r in self.referrals if r.get("inviter_uid") == inviter_uid)
 
-    # ---- Buttons (فيديوهات محفوظة في bot_info.txt) ----
+    # ---- Buttons (فيديوهات) ----
     async def get_button(self, key: str) -> Optional[Dict[str, str]]:
         return self.buttons.get(key)
 
@@ -589,6 +616,56 @@ class BotInfoStore:
 
     async def list_buttons(self) -> List[Dict[str, str]]:
         return [{"key": k, **v} for k, v in self.buttons.items()]
+
+    # ---- Containers ----
+    async def add_container(self, uid: int, cid: str, name: str, image: str) -> bool:
+        async with self._lock:
+            key = str(uid)
+            c = self.containers.setdefault(key, {"default": None, "items": []})
+            if any(it["cid"] == cid for it in c["items"]) or (c["default"] and c["default"]["cid"] == cid):
+                return False
+            c["items"].append({"cid": cid, "name": name, "image": image})
+            self._save_sync()
+            return True
+
+    async def set_default_container(self, uid: int, cid: str) -> bool:
+        async with self._lock:
+            key = str(uid)
+            c = self.containers.get(key)
+            if not c: return False
+            item = next((it for it in c["items"] if it["cid"] == cid), None)
+            if not item: return False
+            c["default"] = {"cid": cid, "name": item["name"], "image": item["image"]}
+            self._save_sync()
+            return True
+
+    async def remove_container(self, uid: int, cid: str) -> bool:
+        async with self._lock:
+            key = str(uid)
+            c = self.containers.get(key)
+            if not c: return False
+            c["items"] = [it for it in c["items"] if it["cid"] != cid]
+            if c["default"] and c["default"]["cid"] == cid:
+                c["default"] = None
+            self._save_sync()
+            return True
+
+    async def list_containers(self, uid: int) -> Dict[str, Any]:
+        return self.containers.get(str(uid), {"default": None, "items": []})
+
+    def get_default_image(self, uid: int) -> str:
+        c = self.containers.get(str(uid))
+        if c and c.get("default"):
+            return c["default"]["image"]
+        return Config.DEFAULT_IMAGE
+
+    async def get_container_by_cid(self, uid: int, cid: str) -> Optional[Dict[str, str]]:
+        c = self.containers.get(str(uid))
+        if not c: return None
+        for it in c.get("items", []):
+            if it["cid"] == cid:
+                return it
+        return None
 
 # ═══════════════════════════════════════════════════════════════════════════
 # HEALTH SERVER
@@ -813,7 +890,7 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO
+# 6 خطوات SSO — سريعة
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -832,7 +909,7 @@ async def _accept_workspace_terms(flow: FlowContext) -> bool:
 
 async def step1_open_and_welcome(flow: FlowContext):
     await flow.update_status("⏳ **[1/6] فتح الرابط...**")
-    await flow.page.wait_for_timeout(1500)
+    await flow.page.wait_for_timeout(1000)
 
     await flow.verify_page(
         ["cloudskillsboost", "console.cloud.google.com", "qwiklabs", "skills.google", "accounts.google.com"],
@@ -848,17 +925,17 @@ async def step1_open_and_welcome(flow: FlowContext):
         if not clicked:
             try: await flow.page.keyboard.press("Enter")
             except Exception: pass
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=15000)
 
     await flow.update_status("👋 **[2/6] تجاوز الترحيب...**")
     try:
-        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=6000)
+        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=4000)
     except Exception:
         pass
     await flow.page.keyboard.press("Enter")
     try:
         btn = flow.page.locator("text='I understand'")
-        if await btn.is_visible(timeout=2000):
+        if await btn.is_visible(timeout=1500):
             await btn.click()
     except Exception:
         pass
@@ -867,41 +944,41 @@ async def step2_accept_tos(flow: FlowContext):
     await flow.update_status("📜 **[2/6] قبول الشروط...**")
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
-        await agree.wait_for(state="visible", timeout=12000)
+        await agree.wait_for(state="visible", timeout=8000)
         boxes = flow.page.get_by_role("checkbox")
         await boxes.nth(0).click()
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.3)
         if await boxes.count() > 1:
             await boxes.nth(1).click()
         await agree.click()
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=20000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=15000)
     except Exception:
         pass
 
-async def step3_enable_api(flow: FlowContext):
+async def step3_enable_api(flow: FlowContext, image: str):
     await flow.update_status(f"🔌 **[3/6] تفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await flow.page.wait_for_timeout(5000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    await flow.page.wait_for_timeout(3500)
     await flow.verify_page(["run.googleapis.com", "cloud console", "apis"], "تفعيل API")
     enable = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
     manage = flow.page.get_by_role("button", name=re.compile("Manage", re.I))
     disable_txt = flow.page.get_by_text(re.compile("Disable API", re.I))
     try:
-        await expect(enable.or_(manage)).to_be_visible(timeout=20000)
+        await expect(enable.or_(manage)).to_be_visible(timeout=15000)
         if await enable.is_visible():
             await enable.click()
-            await expect(manage.or_(disable_txt)).to_be_visible(timeout=120000)
+            await expect(manage.or_(disable_txt)).to_be_visible(timeout=90000)
         elif await manage.is_visible():
             pass
     except Exception as e:
         raise Exception(f"فشل تفعيل API: {e}")
 
-async def step4_create_service(flow: FlowContext):
-    await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`")
+async def step4_create_service(flow: FlowContext, image: str):
+    await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`\n🐳 `{image}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await flow.page.wait_for_timeout(7000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    await flow.page.wait_for_timeout(5000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
     try:
@@ -915,9 +992,9 @@ async def step4_create_service(flow: FlowContext):
 
     try:
         label = flow.page.get_by_text("Container Image URL").first
-        await label.click(timeout=15000)
-        await flow.page.wait_for_timeout(500)
-        await flow.page.keyboard.type(Config.CLOUD_RUN_IMAGE, delay=35)
+        await label.click(timeout=10000)
+        await flow.page.wait_for_timeout(300)
+        await flow.page.keyboard.type(image, delay=25)
     except PlaywrightTimeoutError:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text:
@@ -926,31 +1003,31 @@ async def step4_create_service(flow: FlowContext):
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
-    await flow.page.wait_for_timeout(5000)
+    await flow.page.wait_for_timeout(3000)
 
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
-        if await radio.is_visible(timeout=3000):
+        if await radio.is_visible(timeout=2000):
             await radio.click()
     except Exception:
         try:
             el = flow.page.get_by_text(re.compile("Instance-based", re.I)).first
-            if await el.is_visible(timeout=2000):
+            if await el.is_visible(timeout=1500):
                 await el.click()
         except Exception:
             pass
 
     try:
-        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=4000)
+        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=3000)
     except Exception:
         pass
 
     try:
-        await flow.page.get_by_role("button", name="Hide").click(timeout=1500)
+        await flow.page.get_by_role("button", name="Hide").click(timeout=1200)
     except Exception:
         pass
     await flow.page.keyboard.press("End")
-    await flow.page.wait_for_timeout(1500)
+    await flow.page.wait_for_timeout(1000)
 
     try:
         await flow.page.get_by_role("button", name="Create").click(force=True)
@@ -961,9 +1038,9 @@ async def step4_create_service(flow: FlowContext):
         raise Exception(f"فشل الضغط على Create: {e}")
 
     started = False
-    deadline = time.time() + 30
+    deadline = time.time() + 20
     while time.time() < deadline:
-        await flow.page.wait_for_timeout(1000)
+        await flow.page.wait_for_timeout(800)
         cur_url = flow.page.url.lower()
         body_text = (await flow.page.content()).lower()
 
@@ -988,17 +1065,17 @@ async def step4_create_service(flow: FlowContext):
 async def step5_wait_deploy(flow: FlowContext) -> str:
     await flow.update_status(f"⏳ **[5/6] انتظار النشر...**\n📦 `{flow.project_id}`")
     loc = flow.page.locator('a[href*="run.app"]')
-    await loc.wait_for(state="visible", timeout=360000)
+    await loc.wait_for(state="visible", timeout=240000)
     href = await loc.get_attribute("href")
     if not href: raise Exception("لم أستطع قراءة الرابط.")
     return href
 
 async def step6_finalize(flow: FlowContext, deploy_url: str):
-    await flow.update_status("✅ **[6/6] اكتمل النشر! جاري التحقق...**")
-    await asyncio.sleep(1)
+    await flow.update_status("✅ **[6/6] اكتمل النشر!**")
+    await asyncio.sleep(0.5)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# SEND VIDEO USING InputDocument (إصلاح Failed to convert)
+# SEND VIDEO USING InputDocument
 # ═══════════════════════════════════════════════════════════════════════════
 async def _send_video_by_key(chat_id: int, key: str, caption: str = "") -> bool:
     meta = await info.get_button(key)
@@ -1008,11 +1085,7 @@ async def _send_video_by_key(chat_id: int, key: str, caption: str = "") -> bool:
     try:
         doc_id = int(meta["doc_id"])
         access_hash = int(meta["access_hash"])
-        inp_doc = InputDocument(
-            id=doc_id,
-            access_hash=access_hash,
-            file_reference=b"",
-        )
+        inp_doc = InputDocument(id=doc_id, access_hash=access_hash, file_reference=b"")
         await client.send_file(chat_id, inp_doc, caption=caption or "")
         return True
     except Exception as e:
@@ -1101,6 +1174,93 @@ async def cb_tut_play(event):
     await _send_video_by_key(event.chat_id, v["key"], caption=caption)
 
 # ═══════════════════════════════════════════════════════════════════════════
+# CONTAINERS UI (لكل مستخدم)
+# ═══════════════════════════════════════════════════════════════════════════
+def _new_cid() -> str:
+    return f"c{int(time.time() * 1000) % 1000000}"
+
+async def render_containers_menu(event_or_uid, edit: bool = True):
+    if hasattr(event_or_uid, "sender_id"):
+        uid, chat_id = event_or_uid.sender_id, event_or_uid.chat_id
+    else:
+        uid = chat_id = event_or_uid
+
+    c = await info.list_containers(uid)
+    default = c.get("default")
+    items = c.get("items", [])
+
+    lines = ["📦 **حاوياتي (Docker Images)**\n"]
+    if default:
+        lines.append(f"⭐ **الافتراضية:** `{default['name']}`\n   🐳 `{default['image']}`\n")
+    else:
+        lines.append(f"⚙️ **الافتراضية:** `{Config.DEFAULT_IMAGE}` (تلقائي)\n")
+
+    if items:
+        lines.append(f"\n📋 **حاوياتي الإضافية ({len(items)}):**")
+        for it in items:
+            lines.append(f"• **{it['name']}** — `{it['image']}`")
+    else:
+        lines.append("\n📭 لا حاويات إضافية بعد.")
+
+    buttons = []
+    for it in items:
+        cid = it["cid"]
+        buttons.append([
+            Button.inline(f"⭐ تعيين «{it['name'][:20]}» افتراضية", data=f"cont_default_{cid}".encode()),
+            Button.inline("🗑️", data=f"cont_del_{cid}".encode()),
+        ])
+    buttons.append([Button.inline("➕ إضافة حاوية جديدة", data=b"cont_add")])
+    buttons.append([Button.inline("🔙 رجوع", data=b"cont_back")])
+
+    text = "\n".join(lines)
+    if edit and hasattr(event_or_uid, "edit"):
+        try: return await event_or_uid.edit(text, buttons=buttons)
+        except: pass
+    await client.send_message(chat_id, text, buttons=buttons)
+
+@client.on(events.CallbackQuery(data=b"containers_menu"))
+async def cb_containers_menu(event):
+    await event.answer()
+    await render_containers_menu(event, edit=True)
+
+@client.on(events.CallbackQuery(data=b"cont_add"))
+async def cb_cont_add(event):
+    uid = event.sender_id
+    _state(uid)["awaiting"] = "cont_add_name"
+    await event.edit(
+        "➕ **إضافة حاوية جديدة**\n\n"
+        "أرسل **اسم الحاوية** أولاً (مثال: `حاويتي`)\n\n"
+        "أو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"cont_back")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"cont_back"))
+async def cb_cont_back(event):
+    uid = event.sender_id
+    _state(uid).pop("awaiting", None)
+    _state(uid).pop("cont_name", None)
+    await event.answer()
+    try: await event.delete()
+    except Exception: pass
+    await cmd_start(event)
+
+@client.on(events.CallbackQuery(pattern=r"^cont_default_(.+)$"))
+async def cb_cont_default(event):
+    uid = event.sender_id
+    cid = event.pattern_match.group(1).decode("utf-8")
+    ok = await info.set_default_container(uid, cid)
+    await event.answer("⭐ تم التعيين" if ok else "❌ فشل")
+    await render_containers_menu(event, edit=True)
+
+@client.on(events.CallbackQuery(pattern=r"^cont_del_(.+)$"))
+async def cb_cont_del(event):
+    uid = event.sender_id
+    cid = event.pattern_match.group(1).decode("utf-8")
+    ok = await info.remove_container(uid, cid)
+    await event.answer("🗑️ تم الحذف" if ok else "❌ فشل")
+    await render_containers_menu(event, edit=True)
+
+# ═══════════════════════════════════════════════════════════════════════════
 # ACCESS MESSAGES
 # ═══════════════════════════════════════════════════════════════════════════
 def expired_message() -> str:
@@ -1120,11 +1280,12 @@ def blocked_message() -> str:
     )
 
 # ═══════════════════════════════════════════════════════════════════════════
-# PROCESS TASK
+# PROCESS TASK (مع اختيار الحاوية)
 # ═══════════════════════════════════════════════════════════════════════════
 async def process_task(task: Dict[str, Any]):
     tid, chat_id, msg_id = task["id"], task["chat_id"], task["message_id"]
     sso_url = task["sso_url"]
+    image = task.get("image") or Config.DEFAULT_IMAGE
     project = extract_project_id(sso_url)
     temp_dir, context, flow = None, None, None
     start_time = time.time()
@@ -1158,13 +1319,13 @@ async def process_task(task: Dict[str, Any]):
             page = context.pages[0] if context.pages else await context.new_page()
             flow = FlowContext(page, chat_id, project, tid, msg_id)
 
-            await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(3000)
+            await page.goto(sso_url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
 
             await step1_open_and_welcome(flow)
             await step2_accept_tos(flow)
-            await step3_enable_api(flow)
-            await step4_create_service(flow)
+            await step3_enable_api(flow, image)
+            await step4_create_service(flow, image)
             deploy_url = await step5_wait_deploy(flow)
             await step6_finalize(flow, deploy_url)
 
@@ -1434,7 +1595,8 @@ async def cb_adm_info_download(event):
                 f"📋 المهام: {len(info.tasks)}\n"
                 f"🔗 روابط مستخدمة: {len(info.used_urls)}\n"
                 f"🤝 الإحالات: {len(info.referrals)}\n"
-                f"🎬 فيديوهات: {len(info.buttons)}"
+                f"🎬 فيديوهات: {len(info.buttons)}\n"
+                f"📦 حاويات: {len(info.containers)}"
             ),
         )
     except Exception as e:
@@ -1901,6 +2063,36 @@ async def on_text(event):
         await _broadcast_to_all(uid, event)
         return
 
+    # 🔹 إضافة حاوية: اسم
+    if st.get("awaiting") == "cont_add_name":
+        st["cont_name"] = event.raw_text.strip()
+        st["awaiting"] = "cont_add_image"
+        await event.reply(
+            f"📦 الاسم: **{st['cont_name']}**\n\n"
+            f"الآن أرسل **رابط صورة Docker** (مثال: `docker.io/ajndjd2/ahmed-vip1`)\n"
+            f"أو اضغط التالي لاستخدام الافتراضية: `{Config.DEFAULT_IMAGE}`",
+            buttons=[
+                [Button.inline("⚡ استخدام الافتراضية", data=b"cont_use_default")],
+                [Button.inline("❌ إلغاء", data=b"cont_back")],
+            ],
+        )
+        return
+
+    if st.get("awaiting") == "cont_add_image":
+        image = event.raw_text.strip()
+        name = st.pop("cont_name", "حاويتي")
+        st.pop("awaiting", None)
+        cid = _new_cid()
+        await info.add_container(uid, cid, name, image)
+        await event.reply(
+            f"✅ **تمت إضافة الحاوية!**\n\n"
+            f"📦 الاسم: **{name}**\n🐳 الصورة: `{image}`\n\n"
+            f"يمكنك استخدامها عند إرسال رابط SSO.",
+            buttons=[[Button.inline("📦 حاوياتي", data=b"containers_menu"),
+                      Button.inline("🏠 الرئيسية", data=b"cont_back")]],
+        )
+        return
+
     awaiting = st.get("awaiting")
     if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
         txt = event.raw_text.strip()
@@ -1940,6 +2132,7 @@ async def on_text(event):
         except Exception: pass
         return await event.reply(f"✅ تم منح `{target}` VIP لمدة **{days} يوم**.\n⏳ ينتهي: `{new_until}`", buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]])
 
+    # رابط SSO
     raw_sso = event.raw_text.strip()
     sso = None
     for token in raw_sso.split():
@@ -1963,8 +2156,95 @@ async def on_text(event):
     if await info.is_url_used(sso):
         return await event.reply(f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`")
 
-    msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n⚡ البدء...")
-    await info.add_task(u.id, event.chat_id, msg.id, sso)
+    # اختيار الحاوية
+    c = await info.list_containers(u.id)
+    items = c.get("items", [])
+    default = c.get("default")
+
+    if not items and not default:
+        # لا حاويات → استخدم الافتراضية
+        image = Config.DEFAULT_IMAGE
+        msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n🐳 `{image}`\n⚡ البدء...")
+        await info.add_task(u.id, event.chat_id, msg.id, sso, image=image)
+        return
+
+    if len(items) + (1 if default else 0) == 1:
+        # حاوية واحدة → استخدمها
+        image = default["image"] if default else items[0]["image"]
+        name = default["name"] if default else items[0]["name"]
+        msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n📦 {name}\n🐳 `{image}`\n⚡ البدء...")
+        await info.add_task(u.id, event.chat_id, msg.id, sso, image=image)
+        return
+
+    # أكثر من حاوية → اعرض أزرار اختيار
+    st["pending_sso"] = sso
+    st["awaiting"] = "choose_container"
+    buttons = []
+    if default:
+        buttons.append([Button.inline(f"⭐ {default['name']} (افتراضية)", data=b"cont_choose_default")])
+    for it in items:
+        buttons.append([Button.inline(f"📦 {it['name']}", data=f"cont_choose_{it['cid']}".encode())])
+    buttons.append([Button.inline("➕ حاوية جديدة", data=b"cont_add_from_sso")])
+    buttons.append([Button.inline("❌ إلغاء", data=b"cont_cancel_sso")])
+    await event.reply(
+        f"📦 **اختر الحاوية للنشر**\n\n"
+        f"🔗 المشروع: `{extract_project_id(sso)}`",
+        buttons=buttons,
+    )
+
+@client.on(events.CallbackQuery(data=b"cont_choose_default"))
+async def cb_cont_choose_default(event):
+    uid = event.sender_id
+    st = _state(uid)
+    sso = st.pop("pending_sso", None)
+    st.pop("awaiting", None)
+    if not sso:
+        return await event.answer("انتهت الصلاحية.", alert=True)
+    c = await info.list_containers(uid)
+    default = c.get("default")
+    if not default:
+        return await event.answer("لا حاوية افتراضية.", alert=True)
+    await event.answer("جاري...")
+    try: await event.delete()
+    except Exception: pass
+    msg = await client.send_message(uid, f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n📦 {default['name']}\n🐳 `{default['image']}`\n⚡ البدء...")
+    await info.add_task(uid, uid, msg.id, sso, image=default["image"])
+
+@client.on(events.CallbackQuery(pattern=r"^cont_choose_(.+)$"))
+async def cb_cont_choose(event):
+    uid = event.sender_id
+    cid = event.pattern_match.group(1).decode("utf-8")
+    st = _state(uid)
+    sso = st.pop("pending_sso", None)
+    st.pop("awaiting", None)
+    if not sso:
+        return await event.answer("انتهت الصلاحية.", alert=True)
+    it = await info.get_container_by_cid(uid, cid)
+    if not it:
+        return await event.answer("الحاوية غير موجودة.", alert=True)
+    await event.answer("جاري...")
+    try: await event.delete()
+    except Exception: pass
+    msg = await client.send_message(uid, f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n📦 {it['name']}\n🐳 `{it['image']}`\n⚡ البدء...")
+    await info.add_task(uid, uid, msg.id, sso, image=it["image"])
+
+@client.on(events.CallbackQuery(data=b"cont_add_from_sso"))
+async def cb_cont_add_from_sso(event):
+    uid = event.sender_id
+    st = _state(uid)
+    st["awaiting"] = "cont_add_name"
+    await event.edit("➕ **إضافة حاوية جديدة**\n\nأرسل **اسم الحاوية** الآن.\n\nأو /cancel للإلغاء.")
+    await event.answer()
+
+@client.on(events.CallbackQuery(data=b"cont_cancel_sso"))
+async def cb_cont_cancel_sso(event):
+    uid = event.sender_id
+    st = _state(uid)
+    st.pop("pending_sso", None)
+    st.pop("awaiting", None)
+    await event.answer("أُلغي.")
+    try: await event.delete()
+    except Exception: pass
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.document))
 async def on_file(event):
@@ -1972,7 +2252,6 @@ async def on_file(event):
     st = _state(uid)
     awaiting = st.get("awaiting")
 
-    # 🎬 استلام فيديو شرح (VLESS أو SSO) -> حفظ doc_id + access_hash في bot_info.txt
     if awaiting in ("adm_video_vless_video", "adm_video_sso_video"):
         if not await is_admin(uid): return
         key = "vless_video" if awaiting == "adm_video_vless_video" else "sso_video"
@@ -2029,7 +2308,8 @@ async def on_file(event):
                 f"📋 المهام: {stats['tasks']}\n"
                 f"🔗 روابط: {stats['used_urls']}\n"
                 f"🤝 إحالات: {stats['referrals']}\n"
-                f"🎬 فيديوهات: {stats['buttons']}",
+                f"🎬 فيديوهات: {stats['buttons']}\n"
+                f"📦 حاويات: {stats['containers']}",
                 buttons=[[Button.inline("🔙 رجوع", data=b"adm_menu")]],
             )
         except Exception as e:
@@ -2082,8 +2362,35 @@ async def on_file(event):
     if await info.is_url_used(sso):
         return await event.reply(f"🚫 **الرابط مستخدم من قبل!**\n📦 `{extract_project_id(sso)}`")
 
-    msg = await event.reply(f"✅ استُلم من ملف! 📦 `{extract_project_id(sso)}`\n⚡ البدء...")
-    await info.add_task(u.id, event.chat_id, msg.id, sso)
+    c = await info.list_containers(u.id)
+    items = c.get("items", [])
+    default = c.get("default")
+    if not items and not default:
+        image = Config.DEFAULT_IMAGE
+        msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n🐳 `{image}`\n⚡ البدء...")
+        await info.add_task(u.id, event.chat_id, msg.id, sso, image=image)
+        return
+    if len(items) + (1 if default else 0) == 1:
+        image = default["image"] if default else items[0]["image"]
+        name = default["name"] if default else items[0]["name"]
+        msg = await event.reply(f"✅ استُلم! 📦 `{extract_project_id(sso)}`\n📦 {name}\n🐳 `{image}`\n⚡ البدء...")
+        await info.add_task(u.id, event.chat_id, msg.id, sso, image=image)
+        return
+
+    st["pending_sso"] = sso
+    st["awaiting"] = "choose_container"
+    buttons = []
+    if default:
+        buttons.append([Button.inline(f"⭐ {default['name']} (افتراضية)", data=b"cont_choose_default")])
+    for it in items:
+        buttons.append([Button.inline(f"📦 {it['name']}", data=f"cont_choose_{it['cid']}".encode())])
+    buttons.append([Button.inline("➕ حاوية جديدة", data=b"cont_add_from_sso")])
+    buttons.append([Button.inline("❌ إلغاء", data=b"cont_cancel_sso")])
+    await event.reply(
+        f"📦 **اختر الحاوية للنشر**\n\n"
+        f"🔗 المشروع: `{extract_project_id(sso)}`",
+        buttons=buttons,
+    )
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.video))
 async def on_video(event):
@@ -2099,7 +2406,7 @@ async def on_video(event):
             doc_id = str(vid.id)
             access_hash = str(getattr(vid, "access_hash", 0))
             if not access_hash or access_hash == "0":
-                return await event.reply("❌ access_hash مفقود. أعد الإرسال.")
+                return await event.reply("❌ access_hash مفقود.")
             title = "شرح تركيب VLESS على VPN" if key == "vless_video" else "شرح الحصول على رابط SSO"
             await info.set_button(key, doc_id=doc_id, access_hash=access_hash, title=title, description="")
             await event.reply(
@@ -2123,7 +2430,7 @@ async def on_photo(event):
         await _broadcast_to_all(uid, event)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# /start, /cancel, /tutorials
+# /start, /cancel, /tutorials, /containers
 # ═══════════════════════════════════════════════════════════════════════════
 @client.on(events.NewMessage(pattern=r"^/start(?: (.+))?$"))
 async def cmd_start(event):
@@ -2143,6 +2450,7 @@ async def cmd_start(event):
     buttons = []
     if admin:
         buttons.append([Button.inline("👑 لوحة الأدمن", data=b"adm_menu")])
+    buttons.append([Button.inline("📦 حاوياتي", data=b"containers_menu")])
     buttons.append([Button.inline("📚 شروحات استخدام البوت", data=b"tutorials_menu")])
     buttons.append([Button.inline("🔗 رابط دعوتي", data=b"ref_link")])
 
@@ -2151,6 +2459,9 @@ async def cmd_start(event):
         return
 
     welcome_extra = f"\n🎁 **حصلت على تجربة مجانية لمدة {Config.TRIAL_DAYS} أيام!**\n" if is_new else ""
+    c = await info.list_containers(u.id)
+    default = c.get("default")
+    default_image = default["image"] if default else Config.DEFAULT_IMAGE
 
     await event.respond(
         f"✨ **أهلاً بك {u.first_name or 'صديقي'}!** ✨\n"
@@ -2162,6 +2473,7 @@ async def cmd_start(event):
         f"🌍 **الدولة:** {Config.LAB_COUNTRY}\n\n"
         f"2️⃣ ادخل إلى المختبر واستخرج رابط **SSO**\n"
         f"3️⃣ أرسل رابط SSO هنا (نصاً أو كملف .txt) وسأقوم بالنشر تلقائياً 🚀\n\n"
+        f"🐳 **الحاوية الافتراضية:** `{default_image}`\n\n"
         f"🎁 **ادعُ أصدقاءك** عبر زر «رابط دعوتي» واحصل على **+{Config.REFERRAL_HOURS} ساعات** لكل صديق ينضم.\n\n"
         f"📚 **شروحات الفيديو** متاحة في زر «شروحات استخدام البوت».\n\n"
         f"💡 **ملاحظة:** الرابط صالح مرة واحدة فقط.",
@@ -2172,6 +2484,10 @@ async def cmd_start(event):
 @client.on(events.NewMessage(pattern=r"^/tutorials$"))
 async def cmd_tutorials(event):
     await _render_tutorials(event, edit=False)
+
+@client.on(events.NewMessage(pattern=r"^/containers$"))
+async def cmd_containers(event):
+    await render_containers_menu(event, edit=False)
 
 @client.on(events.CallbackQuery(data=b"ref_link"))
 async def cb_ref_link(event):
@@ -2219,6 +2535,8 @@ async def cmd_cancel(event):
     st.pop("awaiting", None)
     st.pop("current_file", None)
     st.pop("adm_target", None)
+    st.pop("pending_sso", None)
+    st.pop("cont_name", None)
     if await is_admin(event.sender_id):
         await event.reply("أُلغي.", buttons=[[Button.inline("👑 لوحة الأدمن", data=b"adm_menu")]])
     else:
@@ -2247,9 +2565,9 @@ async def main():
         pass
     logger.info("✅ Bot online")
     logger.info(f"💾 Info file: {Config.INFO_FILE}")
-    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)} | 🎬 Videos: {len(info.buttons)}")
+    logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)} | 🎬 Videos: {len(info.buttons)} | 📦 Containers: {len(info.containers)}")
     logger.info(f"👑 ADMIN_IDS = {Config.ADMIN_IDS or 'غير مضبوط (أول مستخدم يصبح أدمن)'}")
-    logger.info(f"🎁 Referral hours = {Config.REFERRAL_HOURS} | Bot: @{_bot_username}")
+    logger.info(f"🎁 Referral hours = {Config.REFERRAL_HOURS} | 🐳 Default image = {Config.DEFAULT_IMAGE}")
     workers = [asyncio.create_task(worker())]
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
