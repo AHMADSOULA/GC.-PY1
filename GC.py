@@ -121,7 +121,7 @@ VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_TEMPLATE = (
     "vless://{uuid}@google.com:443"
     "?security=tls"
-    "&sni=youtubei.googleapis.com"
+    "&sni=youtube.com"
     "&allowInsecure=0"
     "&type=ws"
     "&host={host}"
