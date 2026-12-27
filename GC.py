@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Fast + Fix Enable + Admin Screenshots + Containers
-==============================================================================
-- ADMIN_IDS مضبوط افتراضياً على [7119011124].
+Cloud Run Auto-Deploy Bot — Fast + Optimized
+=============================================
+- تسريع: انتظار الرابط run.app يبدأ فوراً بمجرد ظهوره.
+- إعدادات Cloud Run محسّنة (Instance-based + public access).
+- صور للأدمن فقط.
 - إصلاح زر Enable عبر JS.
-- صور في كل خطوة للأدمن فقط.
-- تسريع الخطوات.
-- حاويات Docker لكل مستخدم في bot_info.txt.
+- كل الميزات: حاويات، دعوات، VIP، حظر، GitHub، فيديوهات.
 """
 
 import asyncio
@@ -57,7 +57,6 @@ class Config:
     API_HASH  = _env("API_HASH", required=True)
     BOT_TOKEN = _env("BOT_TOKEN", required=True)
 
-    # 👑 الأدمن الافتراضي + أي إضافي من Railway
     ADMIN_IDS: List[int] = (
         [int(x) for x in (_env("ADMIN_IDS", "") or "").split(",") if x.strip().isdigit()]
         or [7119011124]
@@ -90,6 +89,9 @@ class Config:
 
     BOT_USERNAME = _env("BOT_USERNAME", "")
     REFERRAL_HOURS = int(_env("REFERRAL_HOURS", "5"))
+
+    # ⚡ تسريع: مهلة انتظار رابط run.app (ثانية)
+    RUN_URL_TIMEOUT = int(_env("RUN_URL_TIMEOUT", "180"))
 
     @classmethod
     def ensure_dirs(cls):
@@ -901,7 +903,7 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO
+# 6 خطوات SSO — سريعة
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -1106,13 +1108,50 @@ async def step4_create_service(flow: FlowContext, image: str):
             "توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع (لم يبدأ النشر بعد الضغط على Create)."
         )
 
+# ⚡ تسريع: انتظار رابط run.app بمجرد ظهوره
 async def step5_wait_deploy(flow: FlowContext) -> str:
-    await flow.update_status(f"⏳ **[5/6] انتظار النشر...**\n📦 `{flow.project_id}`")
-    loc = flow.page.locator('a[href*="run.app"]')
-    await loc.wait_for(state="visible", timeout=240000)
-    href = await loc.get_attribute("href")
-    if not href: raise Exception("لم أستطع قراءة الرابط.")
-    return href
+    await flow.update_status(f"⏳ **[5/6] انتظار الرابط...**\n📦 `{flow.project_id}`")
+
+    # استراتيجية 1: انتظار مباشر لعنصر <a> فيه run.app
+    try:
+        loc = flow.page.locator('a[href*="run.app"]')
+        await loc.first.wait_for(state="visible", timeout=Config.RUN_URL_TIMEOUT * 1000)
+        href = await loc.first.get_attribute("href")
+        if href:
+            return href
+    except Exception:
+        logger.info("لم يظهر رابط run.app مباشرة، ننتقل إلى الاستقصاء.")
+
+    # استراتيجية 2: استقصاء سريع كل ثانية
+    deadline = time.time() + Config.RUN_URL_TIMEOUT
+    while time.time() < deadline:
+        await flow.check_cancel()
+        try:
+            # محاولة البحث عن أي رابط run.app في الصفحة
+            url_in_page = await flow.page.evaluate("""() => {
+                const links = Array.from(document.querySelectorAll('a[href*="run.app"]'));
+                if (links.length > 0) return links[0].href;
+                // البحث في نص الصفحة
+                const txt = document.body.innerText || '';
+                const m = txt.match(/https?:\\/\\/[a-z0-9.\\-]+\\.run\\.app[^\\s"'<>]*/i);
+                return m ? m[0] : null;
+            }""")
+            if url_in_page:
+                return url_in_page
+        except Exception:
+            pass
+
+        # إعادة تحميل الصفحة كل 15 ثانية إن لم يظهر
+        elapsed = Config.RUN_URL_TIMEOUT - (deadline - time.time())
+        if elapsed > 15 and int(elapsed) % 15 == 0:
+            try:
+                await flow.page.reload(wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+
+        await flow.page.wait_for_timeout(1000)
+
+    raise Exception("لم يظهر رابط run.app خلال المهلة المحددة.")
 
 async def step6_finalize(flow: FlowContext, deploy_url: str):
     await flow.update_status("✅ **[6/6] اكتمل النشر!**")
@@ -2642,4 +2681,3 @@ if __name__ == "__main__":
     try: asyncio.run(main())
     except KeyboardInterrupt: pass
     except Exception: traceback.print_exc()
-       
