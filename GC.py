@@ -127,7 +127,7 @@ VLESS_TEMPLATE = (
     "&host={host}"
     "&path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214"
     "&encryption=none"
-    "#%40AHMAD3214"
+    "YOUTUBE "
 )
 
 REGION_COUNTRY = {
