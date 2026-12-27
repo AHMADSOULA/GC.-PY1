@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Fast + Optimized
-=============================================
-- تسريع: انتظار الرابط run.app يبدأ فوراً بمجرد ظهوره.
-- إعدادات Cloud Run محسّنة (Instance-based + public access).
+Cloud Run Auto-Deploy Bot — Fast + Rejected Detection + All Features
+====================================================================
+- اكتشاف فوري لرابط SSO منتهي/محظور (signin/rejected).
+- تسريع شديد للخطوات.
 - صور للأدمن فقط.
-- إصلاح زر Enable عبر JS.
-- كل الميزات: حاويات، دعوات، VIP، حظر، GitHub، فيديوهات.
+- حاويات، دعوات، VIP، GitHub، فيديوهات.
 """
 
 import asyncio
@@ -90,7 +89,6 @@ class Config:
     BOT_USERNAME = _env("BOT_USERNAME", "")
     REFERRAL_HOURS = int(_env("REFERRAL_HOURS", "5"))
 
-    # ⚡ تسريع: مهلة انتظار رابط run.app (ثانية)
     RUN_URL_TIMEOUT = int(_env("RUN_URL_TIMEOUT", "180"))
 
     @classmethod
@@ -829,7 +827,7 @@ _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT
+# FLOW CONTEXT (مع verify_page سريع واكتشاف rejected)
 # ═══════════════════════════════════════════════════════════════════════════
 class FlowContext:
     def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int, is_admin: bool = False):
@@ -880,25 +878,24 @@ class FlowContext:
             url = self.page.url.lower()
             content = (await self.page.content()).lower()
 
+            # ✅ كشف سريع للأخطاء
+            if "signin/rejected" in url or "couldn't sign you in" in content:
+                raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
             if "accounts.google.com/v3/signin/identifier" in url or "accounts.google.com/signin/v2/identifier" in url:
                 raise AccountDeletedError("الحساب محذوف أو غير موجود.")
-
             if "workspacetermsofservice" in url or "welcome to your new account" in content:
                 return
-
             if "accounts.google.com" in url:
                 if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
                     raise AccountDeletedError("الحساب محذوف أو غير موجود.")
                 if "verify it's you" in content or "2-step verification" in content:
                     raise GoogleVerifyError("جوجل تطلب التحقق.")
-                await self.page.wait_for_timeout(3000)
+                await self.page.wait_for_timeout(2000)
                 continue
-
             if any(k in url or k in content for k in expected_keywords):
                 return
-
             logger.info(f"verify_page({step_name}) attempt {attempt+1}: URL={self.page.url}")
-            await self.page.wait_for_timeout(3000)
+            await self.page.wait_for_timeout(2000)
 
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
@@ -922,7 +919,7 @@ async def _accept_workspace_terms(flow: FlowContext) -> bool:
 
 async def step1_open_and_welcome(flow: FlowContext):
     await flow.update_status("⏳ **[1/6] فتح الرابط...**")
-    await flow.page.wait_for_timeout(800)
+    await flow.page.wait_for_timeout(500)
 
     await flow.verify_page(
         ["cloudskillsboost", "console.cloud.google.com", "qwiklabs", "skills.google", "accounts.google.com"],
@@ -932,23 +929,26 @@ async def step1_open_and_welcome(flow: FlowContext):
     url_now = flow.page.url.lower()
     content = (await flow.page.content()).lower()
 
+    if "signin/rejected" in url_now or "couldn't sign you in" in content:
+        raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
+
     if "workspacetermsofservice" in url_now or "welcome to your new account" in content:
         await flow.update_status("📜 **[1/6] قبول شروط Workspace...**")
         clicked = await _accept_workspace_terms(flow)
         if not clicked:
             try: await flow.page.keyboard.press("Enter")
             except Exception: pass
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=15000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=12000)
 
     await flow.update_status("👋 **[2/6] تجاوز الترحيب...**")
     try:
-        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=4000)
+        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=3000)
     except Exception:
         pass
     await flow.page.keyboard.press("Enter")
     try:
         btn = flow.page.locator("text='I understand'")
-        if await btn.is_visible(timeout=1500):
+        if await btn.is_visible(timeout=1200):
             await btn.click()
     except Exception:
         pass
@@ -957,22 +957,22 @@ async def step2_accept_tos(flow: FlowContext):
     await flow.update_status("📜 **[2/6] قبول الشروط...**")
     try:
         agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
-        await agree.wait_for(state="visible", timeout=8000)
+        await agree.wait_for(state="visible", timeout=5000)
         boxes = flow.page.get_by_role("checkbox")
         await boxes.nth(0).click()
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.2)
         if await boxes.count() > 1:
             await boxes.nth(1).click()
         await agree.click()
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=15000)
+        await flow.page.wait_for_load_state("domcontentloaded", timeout=10000)
     except Exception:
         pass
 
 async def step3_enable_api(flow: FlowContext, image: str):
     await flow.update_status(f"🔌 **[3/6] تفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
     url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    await flow.page.wait_for_timeout(3000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    await flow.page.wait_for_timeout(2000)
     await flow.verify_page(["run.googleapis.com", "cloud console", "apis"], "تفعيل API")
 
     enable_btn = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
@@ -980,7 +980,7 @@ async def step3_enable_api(flow: FlowContext, image: str):
     disable_txt = flow.page.get_by_text(re.compile("Disable API", re.I))
 
     try:
-        await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
+        await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=10000)
     except Exception:
         body_text = (await flow.page.content()).lower()
         if "disable api" in body_text or "manage" in body_text:
@@ -1007,24 +1007,24 @@ async def step3_enable_api(flow: FlowContext, image: str):
                 break
         except Exception as e:
             logger.warning(f"step3 JS click attempt {attempt+1} failed: {e}")
-        await flow.page.wait_for_timeout(1200)
+        await flow.page.wait_for_timeout(800)
 
     if not clicked:
         try:
-            await enable_btn.click(force=True, timeout=8000)
+            await enable_btn.click(force=True, timeout=6000)
         except Exception as e:
             raise Exception(f"فشل الضغط على Enable: {e}")
 
     try:
-        await expect(manage_btn.or_(disable_txt)).to_be_visible(timeout=90000)
+        await expect(manage_btn.or_(disable_txt)).to_be_visible(timeout=60000)
     except Exception:
         logger.warning("Manage/Disable لم يظهر بعد التفعيل، نكمل")
 
 async def step4_create_service(flow: FlowContext, image: str):
     await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`\n🐳 `{image}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    await flow.page.wait_for_timeout(5000)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
+    await flow.page.wait_for_timeout(3000)
     await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
 
     try:
@@ -1038,9 +1038,9 @@ async def step4_create_service(flow: FlowContext, image: str):
 
     try:
         label = flow.page.get_by_text("Container Image URL").first
-        await label.click(timeout=10000)
-        await flow.page.wait_for_timeout(300)
-        await flow.page.keyboard.type(image, delay=25)
+        await label.click(timeout=8000)
+        await flow.page.wait_for_timeout(200)
+        await flow.page.keyboard.type(image, delay=15)
     except PlaywrightTimeoutError:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text:
@@ -1049,31 +1049,26 @@ async def step4_create_service(flow: FlowContext, image: str):
     except Exception as e:
         raise Exception(f"فشل إدخال رابط الحاوية: {e}")
 
-    await flow.page.wait_for_timeout(3000)
+    await flow.page.wait_for_timeout(2000)
 
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
-        if await radio.is_visible(timeout=2000):
+        if await radio.is_visible(timeout=1500):
             await radio.click()
-    except Exception:
-        try:
-            el = flow.page.get_by_text(re.compile("Instance-based", re.I)).first
-            if await el.is_visible(timeout=1500):
-                await el.click()
-        except Exception:
-            pass
-
-    try:
-        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=3000)
     except Exception:
         pass
 
     try:
-        await flow.page.get_by_role("button", name="Hide").click(timeout=1200)
+        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=2000)
+    except Exception:
+        pass
+
+    try:
+        await flow.page.get_by_role("button", name="Hide").click(timeout=1000)
     except Exception:
         pass
     await flow.page.keyboard.press("End")
-    await flow.page.wait_for_timeout(1000)
+    await flow.page.wait_for_timeout(800)
 
     try:
         await flow.page.get_by_role("button", name="Create").click(force=True)
@@ -1084,18 +1079,18 @@ async def step4_create_service(flow: FlowContext, image: str):
         raise Exception(f"فشل الضغط على Create: {e}")
 
     started = False
-    deadline = time.time() + 20
+    deadline = time.time() + 15
     while time.time() < deadline:
-        await flow.page.wait_for_timeout(800)
+        await flow.page.wait_for_timeout(600)
         cur_url = flow.page.url.lower()
         body_text = (await flow.page.content()).lower()
 
-        if "already exists" in body_text or "service already exists" in body_text or "الخدمة موجودة بالفعل" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع.")
+        if "already exists" in body_text or "service already exists" in body_text:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
 
         if ("/run/detail" in cur_url or "/run/services" in cur_url
                 or ("run.app" in body_text and 'href="http' in body_text)
-                or "deploying" in body_text or "جاري النشر" in body_text):
+                or "deploying" in body_text):
             started = True
             break
 
@@ -1104,15 +1099,11 @@ async def step4_create_service(flow: FlowContext, image: str):
             break
 
     if not started:
-        raise ServiceExistsError(
-            "توجد خدمة Cloud Run بنفس الاسم مسبقاً في هذا المشروع (لم يبدأ النشر بعد الضغط على Create)."
-        )
+        raise ServiceExistsError("لم يبدأ النشر (الخدمة موجودة مسبقاً).")
 
-# ⚡ تسريع: انتظار رابط run.app بمجرد ظهوره
 async def step5_wait_deploy(flow: FlowContext) -> str:
     await flow.update_status(f"⏳ **[5/6] انتظار الرابط...**\n📦 `{flow.project_id}`")
 
-    # استراتيجية 1: انتظار مباشر لعنصر <a> فيه run.app
     try:
         loc = flow.page.locator('a[href*="run.app"]')
         await loc.first.wait_for(state="visible", timeout=Config.RUN_URL_TIMEOUT * 1000)
@@ -1120,18 +1111,15 @@ async def step5_wait_deploy(flow: FlowContext) -> str:
         if href:
             return href
     except Exception:
-        logger.info("لم يظهر رابط run.app مباشرة، ننتقل إلى الاستقصاء.")
+        pass
 
-    # استراتيجية 2: استقصاء سريع كل ثانية
     deadline = time.time() + Config.RUN_URL_TIMEOUT
     while time.time() < deadline:
         await flow.check_cancel()
         try:
-            # محاولة البحث عن أي رابط run.app في الصفحة
             url_in_page = await flow.page.evaluate("""() => {
                 const links = Array.from(document.querySelectorAll('a[href*="run.app"]'));
                 if (links.length > 0) return links[0].href;
-                // البحث في نص الصفحة
                 const txt = document.body.innerText || '';
                 const m = txt.match(/https?:\\/\\/[a-z0-9.\\-]+\\.run\\.app[^\\s"'<>]*/i);
                 return m ? m[0] : null;
@@ -1140,18 +1128,9 @@ async def step5_wait_deploy(flow: FlowContext) -> str:
                 return url_in_page
         except Exception:
             pass
+        await flow.page.wait_for_timeout(600)
 
-        # إعادة تحميل الصفحة كل 15 ثانية إن لم يظهر
-        elapsed = Config.RUN_URL_TIMEOUT - (deadline - time.time())
-        if elapsed > 15 and int(elapsed) % 15 == 0:
-            try:
-                await flow.page.reload(wait_until="domcontentloaded", timeout=15000)
-            except Exception:
-                pass
-
-        await flow.page.wait_for_timeout(1000)
-
-    raise Exception("لم يظهر رابط run.app خلال المهلة المحددة.")
+    raise Exception("لم يظهر رابط run.app.")
 
 async def step6_finalize(flow: FlowContext, deploy_url: str):
     await flow.update_status("✅ **[6/6] اكتمل النشر!**")
@@ -1403,8 +1382,8 @@ async def process_task(task: Dict[str, Any]):
             user_is_admin = await is_admin(task.get("user_id") or chat_id)
             flow = FlowContext(page, chat_id, project, tid, msg_id, is_admin=user_is_admin)
 
-            await page.goto(sso_url, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(1500)
+            await page.goto(sso_url, wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(800)
 
             await step1_open_and_welcome(flow)
             await step2_accept_tos(flow)
@@ -1425,7 +1404,7 @@ async def process_task(task: Dict[str, Any]):
         if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
     except AccountDeletedError as ade:
         if flow:
-            await flow.send_error_photo(f"🚫 **الحساب محذوف أو غير موجود!**\n\n📦 المشروع: `{project}`\n🔍 السبب: {str(ade)}")
+            await flow.send_error_photo(f"🚫 **الرابط منتهي أو الحساب محذوف!**\n\n📦 المشروع: `{project}`\n🔍 السبب: {str(ade)}\n\n💡 اطلب رابط SSO جديداً.")
         await info.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
         logger.warning(f"Task #{tid} service exists: {see}")
