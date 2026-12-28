@@ -8,6 +8,7 @@ Cloud Run Auto-Deploy Bot — API Engine (بدون Playwright)
   4) إنشاء الخدمة (Cloud Run v2)  5) انتظار الرابط  6) فتح الوصول العام → VLESS.
 - زر "⚡ إنشاء VLESS تلقائي" للأدمن: إيميل + كلمة سر → نشر كامل خلال ثوانٍ.
 - رابط SSO: يُفتح عبر HTTP، تُستخرج جلسة Google ثم توكن OAuth2، وبعدها نفس خطوات API.
+- إذا طلبت جوجل متصفح (صفحة JavaScript) لا نقول «الرابط منتهي»: نجرب متصفح لو موجود، وإلا نطلب إيميل/كلمة سر حساب المختبر ونكمل عبر API.
 - كل الميزات السابقة: حاويات، دعوات، VIP، حظر، فيديوهات، GitHub، bot_info.txt.
 """
 
@@ -161,6 +162,9 @@ REGION_COUNTRY = {
 class AccountError(Exception): pass
 class AccountDeletedError(Exception): pass
 class GoogleVerifyError(Exception): pass
+class BrowserRequiredError(Exception):
+    """رابط SSO سليم لكن جوجل تطلب متصفح (صفحة JavaScript) لإكمال الدخول."""
+    pass
 class TaskCancelledError(Exception): pass
 class PageMismatchError(Exception): pass
 class ServiceExistsError(Exception): pass
@@ -1127,6 +1131,220 @@ def _pick_consent_form(page_html: str) -> Optional[Dict[str, Any]]:
     return best
 
 
+_QWI_EMAIL_RE = re.compile(r"\b(student[-A-Za-z0-9._]*@qwiklabs\.net)\b", re.I)
+
+_SSO_DEAD_HINTS = (
+    "this link has expired",
+    "link has expired",
+    "the link you requested",
+    "no longer valid",
+    "session has expired",
+    "account has been deleted",
+    "account is deleted",
+    "account is disabled",
+    "couldn't find your google account",
+    "couldn't sign you in",
+    "this lab has expired",
+)
+
+
+def _is_google_signin_url(url: str) -> bool:
+    low = (url or "").lower()
+    return (
+        "accounts.google.com/v3/signin" in low
+        or "accounts.google.com/signin" in low
+        or "accounts.google.com/servicelogin" in low
+        or "/signin/identifier" in low
+        or "workspacetermsofservice" in low
+    )
+
+
+def _find_student_email(page: str) -> Optional[str]:
+    m = _QWI_EMAIL_RE.search(html_unescape(page or ""))
+    return m.group(1) if m else None
+
+
+def _sso_credentials_from_url(sso_url: str) -> Optional[tuple]:
+    """بعض روابط SSO تحمل بيانات حساب المختبر داخل باراميتر base64 — نجرّب نلقطها."""
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(sso_url or "").query)
+    except Exception:
+        return None
+    for _k, vals in q.items():
+        for v in vals:
+            if not v or len(v) < 24:
+                continue
+            cand = v.replace("-", "+").replace("_", "/")
+            try:
+                raw = base64.b64decode(cand + "=" * (-len(cand) % 4))
+                text = raw.decode("utf-8", errors="ignore")
+            except Exception:
+                continue
+            email_m = _QWI_EMAIL_RE.search(text)
+            if not email_m:
+                continue
+            pwd_m = re.search(
+                r'"?[Pp](?:assword|asswd|wd)"?\s*[:=]\s*"([^"]{6,64})"', text
+            )
+            if pwd_m:
+                return email_m.group(1), pwd_m.group(1)
+    return None
+
+
+def _extract_js_redirect(page: str) -> Optional[str]:
+    """يلتقط تحويل JS داخل الصفحة (جوجل تستخدمه في صفحات الدخول)."""
+    text = html_unescape(page or "")
+    for pat in (
+        r'(?:window\.)?location\.replace\(\s*["\']([^"\']+)["\']',
+        r'(?:window\.)?location\.assign\(\s*["\']([^"\']+)["\']',
+        r'location\.href\s*=\s*["\']([^"\']+)["\']',
+        r'(?:window\.)?location\s*=\s*["\']([^"\']+)["\']',
+    ):
+        m = re.search(pat, text, re.I)
+        if m:
+            u = (m.group(1) or "").strip()
+            u = (u.replace("\\/", "/").replace("\\u003d", "=")
+                  .replace("\\u0026", "&").replace("&amp;", "&"))
+            if u.startswith(("http://", "https://", "/")):
+                return u
+    return None
+
+
+def _extract_meta_refresh(page: str) -> Optional[str]:
+    for m in re.finditer(r"<meta\b[^>]*>", page or "", re.I):
+        tag = m.group(0)
+        if "refresh" not in tag.lower():
+            continue
+        mm = re.search(
+            r"content\s*=\s*[\"']?\s*\d+\s*[;,]\s*(?:url\s*=\s*)?([^\"'>\s]+)",
+            tag, re.I,
+        )
+        if mm:
+            u = html_unescape(mm.group(1)).strip().strip("\"'")
+            if u:
+                return u
+    return None
+
+
+def _pick_auto_form(page: str, email_hint: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    يلتقط نموذج صفحة جوجل اللي ينرسل تلقائياً:
+      - ما فيه حقل كلمة سر
+      - فيه حقول مخفية (hidden) لازم ترجع بنفس القيم
+      - أي حقل نصي فاضي يتعبّى بإيميل حساب المختبر إذا لقيـناه بالصفحة
+    """
+    best: Optional[Dict[str, Any]] = None
+    best_score = -1
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form\s*>", page or "", re.S | re.I):
+        attrs = _parse_attrs(m.group(1))
+        inner = m.group(2)
+        action = html_unescape(attrs.get("action", "") or "")
+        method = (attrs.get("method") or "POST").upper()
+        data: Dict[str, str] = {}
+        button: Optional[Dict[str, str]] = None
+        has_hidden = False
+        has_secret = False
+        empty_fields: List[str] = []
+        for im in re.finditer(r"<(input|button)\b([^>]*)>", inner, re.I):
+            tag = im.group(1).lower()
+            a = _parse_attrs(im.group(2))
+            typ = (a.get("type") or ("submit" if tag == "button" else "text")).lower()
+            name = a.get("name")
+            val = html_unescape(a.get("value", ""))
+            if typ == "password":
+                has_secret = True
+                break
+            if not name:
+                continue
+            if typ == "hidden":
+                data[name] = val
+                has_hidden = True
+            elif typ in ("submit", "button", "image"):
+                if button is None and typ == "submit":
+                    button = {"name": name, "value": val}
+            elif typ in ("text", "email", "tel"):
+                data[name] = val
+                if not val:
+                    empty_fields.append(name)
+            elif typ in ("checkbox", "radio"):
+                if val:
+                    data[name] = val
+        if has_secret or not has_hidden:
+            continue
+        if empty_fields:
+            if email_hint:
+                for f in empty_fields:
+                    data[f] = email_hint
+            else:
+                continue
+        score = len(data)
+        low_action = action.lower()
+        if any(k in low_action for k in ("signin", "challenge", "oauth", "consent", "approval")):
+            score += 5
+        if score > best_score:
+            best_score = score
+            best = {"action": action, "method": method, "data": data, "button": button}
+    return best
+
+
+def _default_page_step(final_url: str, body: str):
+    """خطوة متابعة تلقائية: تحويل JS / meta refresh / نموذج جوجل التلقائي."""
+    nxt = _extract_js_redirect(body) or _extract_meta_refresh(body)
+    if nxt:
+        return ("GET", urllib.parse.urljoin(final_url, nxt), None)
+
+    form = _pick_auto_form(body, _find_student_email(body))
+    if form and form.get("action"):
+        action = urllib.parse.urljoin(final_url, form["action"])
+        host = urllib.parse.urlparse(final_url).netloc.lower()
+        a_low = (form.get("action") or "").lower()
+        allowed = (
+            "accounts.google.com" in host
+            or "accounts.google.com" in a_low
+            or any(k in a_low for k in ("signin", "oauth", "challenge", "consent", "approval", "terms"))
+        )
+        if not allowed:
+            return None
+        payload = dict(form.get("data") or {})
+        btn = form.get("button")
+        if btn and btn.get("name"):
+            payload[btn["name"]] = btn.get("value", "")
+        if (form.get("method") or "POST") == "GET":
+            qs = urllib.parse.urlencode(payload)
+            sep = "&" if "?" in action else "?"
+            return ("GET", action + ((sep + qs) if qs else ""), None)
+        return ("POST", action, payload)
+    return None
+
+
+def _oauth_page_step(final_url: str, body: str):
+    """خطوة صفحة الموافقة (OAuth consent) أو أي صفحة جوجل تلقائية."""
+    form = _pick_consent_form(body)
+    if form and form.get("action"):
+        action = urllib.parse.urljoin(final_url, form.get("action") or "")
+        payload = dict(form.get("data") or {})
+        btn = form.get("button")
+        if btn and btn.get("name"):
+            payload[btn["name"]] = btn.get("value", "")
+        return ("POST", action, payload)
+    return _default_page_step(final_url, body)
+
+
+def _sso_reached(url: str, body: str) -> bool:
+    """هل خلصنا الدخول؟ (أي صفحة جوجل غير صفحة تسجيل الدخول)."""
+    low = (url or "").lower()
+    host = urllib.parse.urlparse(low).netloc
+    if not host:
+        return False
+    if "accounts.google.com" in host:
+        return False
+    if host.endswith("skills.google") or host == "skills.google":
+        return False
+    if host.endswith("google.com") or host.endswith("google.com."):
+        return True
+    return False
+
+
 class GoogleWebSession:
     """جلسة HTTP بكوكيز Google: تفتح رابط SSO ثم تجيب توكن API."""
 
@@ -1136,12 +1354,14 @@ class GoogleWebSession:
             cookie_jar=self.jar,
             headers={
                 "User-Agent": BROWSER_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+                "Upgrade-Insecure-Requests": "1",
             },
         )
         self.final_url = ""
         self.html = ""
+        self.chain: List[str] = []
 
     async def close(self):
         try:
@@ -1149,37 +1369,112 @@ class GoogleWebSession:
         except Exception:
             pass
 
-    async def follow(self, url: str, max_hops: int = 15):
-        """GET مع متابعة redirect يدوياً (عشان نمسك كل الكوكيز)."""
-        cur = url
-        status, text = 0, ""
-        for _ in range(max_hops):
-            async with self.session.get(
-                cur, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=35)
-            ) as r:
-                status = r.status
-                loc = r.headers.get("Location")
-                if status in (301, 302, 303, 307, 308) and loc:
-                    cur = urllib.parse.urljoin(cur, loc)
-                    continue
-                self.final_url = str(r.url)
-                text = await r.text(errors="replace")
-                self.html = text
-                return status, text
+    @staticmethod
+    def clean_url(url: str) -> str:
+        return html_unescape((url or "").strip()).strip("<>\"'")
+
+    async def _once(self, method: str, url: str, data: Optional[Dict[str, str]] = None,
+                    referer: Optional[str] = None):
+        headers: Dict[str, str] = {
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-User": "?1",
+        }
+        if referer:
+            headers["Referer"] = referer
+            try:
+                rh = urllib.parse.urlparse(referer).netloc
+                th = urllib.parse.urlparse(url).netloc
+                if rh == th:
+                    headers["Sec-Fetch-Site"] = "same-origin"
+                elif rh.split(".")[-2:] == th.split(".")[-2:]:
+                    headers["Sec-Fetch-Site"] = "same-site"
+                else:
+                    headers["Sec-Fetch-Site"] = "cross-site"
+            except Exception:
+                pass
+        kw: Dict[str, Any] = {}
+        if method == "POST":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            try:
+                headers["Origin"] = "https://" + urllib.parse.urlparse(url).netloc
+            except Exception:
+                pass
+            kw["data"] = data or {}
+        async with self.session.request(
+            method, url, allow_redirects=False, headers=headers,
+            timeout=aiohttp.ClientTimeout(total=40), **kw
+        ) as r:
+            loc = r.headers.get("Location")
+            body = "" if loc else await r.text(errors="replace")
+            return r.status, loc, body, str(r.url)
+
+    async def _walk(self, start_url: str, *, stop_prefix: Optional[str] = None,
+                    is_success=None, page_handler=None, max_steps: int = 35) -> Optional[str]:
+        """يمشي في السلسلة: redirects + تحويل JS + meta refresh + نماذج تلقائية."""
+        handler = page_handler or _default_page_step
+        cur = self.clean_url(start_url)
+        method, data, referer = "GET", None, None
+        seen = set()
         self.final_url = cur
-        self.html = text
-        return status, text
+        self.html = ""
+
+        for _ in range(max_steps):
+            if stop_prefix and cur.startswith(stop_prefix):
+                return cur
+            key = (method, cur, json.dumps(data, sort_keys=True) if data else "")
+            if key in seen:
+                return None
+            seen.add(key)
+
+            try:
+                status, loc, body, final = await self._once(method, cur, data, referer)
+            except Exception as e:
+                logger.warning(f"SSO walk error at {cur[:120]}: {e}")
+                return None
+            self.chain.append(f"{status} {final[:140]}")
+
+            if loc:
+                nxt = urllib.parse.urljoin(final, loc)
+                referer = final
+                cur = nxt
+                method, data = "GET", None
+                if stop_prefix and cur.startswith(stop_prefix):
+                    return cur
+                continue
+
+            self.final_url, self.html = final, body
+            if is_success and is_success(final, body):
+                return final
+
+            step = handler(final, body)
+            if not step:
+                return None
+            method, cur, data = step
+            referer = final
+        return None
 
     async def open_sso(self, sso_url: str) -> None:
-        await self.follow(sso_url)
-        low_url = self.final_url.lower()
-        low_html = self.html.lower()
-        if ("accounts.google.com/v3/signin" in low_url
-                or "accounts.google.com/signin" in low_url
-                or "/signin/identifier" in low_url):
-            raise AccountDeletedError("الرابط يحتاج تسجيل دخول (منتهي الصلاحية).")
-        if "signin/rejected" in low_url or "couldn't sign you in" in low_html:
-            raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
+        res = await self._walk(sso_url, is_success=_sso_reached, max_steps=35)
+        if res:
+            return
+
+        low_url = (self.final_url or "").lower()
+        low_html = (self.html or "").lower()
+
+        if any(h in low_html for h in _SSO_DEAD_HINTS) or "signin/rejected" in low_url:
+            raise AccountDeletedError("رابط SSO منتهي الصلاحية أو الحساب محذوف.")
+
+        if _is_google_signin_url(low_url):
+            # رابط سليم لكن جوجل ما تقبل الدخول بدون متصفح (صفحة JavaScript)
+            raise BrowserRequiredError(
+                f"جوجل طلبت تسجيل دخول بمتصفح ({urllib.parse.urlparse(self.final_url).netloc})"
+            )
+
+        host = urllib.parse.urlparse(self.final_url).netloc or "?"
+        raise AccountDeletedError(
+            f"ما قدرت أفتح جلسة Google من الرابط (توقفت عند {host})."
+        )
 
     async def _submit_consent(self, action: str, referer: str,
                               form: Dict[str, Any]) -> Optional[str]:
@@ -1224,52 +1519,28 @@ class GoogleWebSession:
             "include_granted_scopes": "true",
             "hl": "en",
         })
-        cur = auth_url
+        got = await self._walk(
+            auth_url,
+            stop_prefix=OAUTH_REDIRECT,
+            page_handler=_oauth_page_step,
+            max_steps=20,
+        )
+        if got and got.startswith(OAUTH_REDIRECT):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(got).query)
+            code = (q.get("code") or [None])[0]
+            if code:
+                return code
+            raise GoogleVerifyError(
+                f"تعذرت الموافقة على الصلاحيات: {(q.get('error') or ['error'])[0]}"
+            )
 
-        for _step in range(10):
-            async with self.session.get(
-                cur,
-                allow_redirects=False,
-                headers={"Referer": "https://console.cloud.google.com/"},
-                timeout=aiohttp.ClientTimeout(total=35),
-            ) as r:
-                loc = r.headers.get("Location")
-                body = "" if loc else await r.text(errors="replace")
-
-            if loc:
-                nxt = urllib.parse.urljoin(cur, loc)
-                if nxt.startswith(OAUTH_REDIRECT):
-                    q = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
-                    if q.get("code"):
-                        return q["code"][0]
-                    raise GoogleVerifyError(
-                        f"تعذرت الموافقة على الصلاحيات: {q.get('error', ['error'])[0]}"
-                    )
-                low = nxt.lower()
-                if ("accounts.google.com/v3/signin" in low or "/signin/identifier" in low
-                        or "accounts.google.com/signin" in low):
-                    raise AccountDeletedError("جلسة Google غير مسجّلة الدخول.")
-                cur = nxt
-                continue
-
-            form = _pick_consent_form(body)
-            if not form:
-                raise GoogleVerifyError("ما قدرت أكمل خطوة الموافقة تلقائياً على الصلاحيات.")
-
-            action = urllib.parse.urljoin(cur, form.get("action") or "")
-            nxt = await self._submit_consent(action, cur, form)
-            if not nxt:
-                raise GoogleVerifyError("رفضت صفحة الموافقة الطلب التلقائي.")
-            if nxt.startswith(OAUTH_REDIRECT):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
-                if q.get("code"):
-                    return q["code"][0]
-                raise GoogleVerifyError(
-                    f"تعذرت الموافقة على الصلاحيات: {q.get('error', ['error'])[0]}"
-                )
-            cur = nxt
-
-        raise GoogleVerifyError("تعذر الحصول على كود الموافقة (خطوات كثيرة).")
+        low_url = (self.final_url or "").lower()
+        low_html = (self.html or "").lower()
+        if any(h in low_html for h in _SSO_DEAD_HINTS) or "signin/rejected" in low_url:
+            raise AccountDeletedError("جلسة Google مرفوضة أو منتهية.")
+        if _is_google_signin_url(low_url):
+            raise BrowserRequiredError("جوجل طلبت تسجيل دخول بمتصفح أثناء الموافقة.")
+        raise GoogleVerifyError("ما قدرت أكمل خطوة الموافقة تلقائياً على الصلاحيات.")
 
     async def web_access_token(self) -> str:
         code = await self._oauth_code()
@@ -1296,6 +1567,160 @@ class GoogleWebSession:
                 f"{j.get('error_description') or j.get('error') or text[:200]}"
             )
         return tok
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# 2.5) مسار احتياطي اختياري: فتح رابط SSO بمتصفح (إذا playwright مثبت)
+# ───────────────────────────────────────────────────────────────────────────
+def _playwright_available() -> bool:
+    try:
+        import playwright  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+async def browser_sso_token(sso_url: str) -> Optional[str]:
+    """يفتح رابط SSO بمتصفح Chromium (لو playwright مثبت) ويرجّع توكن API."""
+    try:
+        from playwright.async_api import async_playwright
+    except Exception:
+        return None
+
+    auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+        "client_id": GCLOUD_CLIENT_ID,
+        "redirect_uri": OAUTH_REDIRECT,
+        "response_type": "code",
+        "scope": CLOUD_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "hl": "en",
+    })
+
+    code_holder: Dict[str, str] = {}
+
+    async def _catch_redirect(route):
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+            if q.get("code"):
+                code_holder["code"] = q["code"][0]
+            await route.fulfill(status=200, content_type="text/html", body="<h1>ok</h1>")
+        except Exception:
+            try:
+                await route.abort()
+            except Exception:
+                pass
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=[
+                "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+            ])
+            try:
+                ctx = await browser.new_context(
+                    user_agent=BROWSER_UA, locale="en-US",
+                    viewport={"width": 1280, "height": 860},
+                )
+                await ctx.route(OAUTH_REDIRECT.rstrip("/") + "/**", _catch_redirect)
+                page = await ctx.new_page()
+
+                await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
+
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    url_now = (page.url or "").lower()
+                    if "console.cloud.google.com" in url_now:
+                        break
+                    if "signin/rejected" in url_now:
+                        return None
+                    clicked = False
+                    for sel in ("text=I understand", "text=Agree and continue",
+                                "button:has-text('Agree and continue')",
+                                "button:has-text('I understand')",
+                                "button:has-text('Accept')"):
+                        try:
+                            loc = page.locator(sel).first
+                            if await loc.is_visible(timeout=250):
+                                await loc.click(timeout=2000)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+                    if not clicked:
+                        try:
+                            boxes = page.get_by_role("checkbox")
+                            if await boxes.count() > 0:
+                                await boxes.nth(0).click(timeout=600)
+                        except Exception:
+                            pass
+                        try:
+                            await page.keyboard.press("Enter")
+                        except Exception:
+                            pass
+                    try:
+                        await page.wait_for_timeout(1100)
+                    except Exception:
+                        break
+
+                if "console.cloud.google.com" not in (page.url or "").lower():
+                    return None
+
+                await page.goto(auth_url, wait_until="domcontentloaded", timeout=45000)
+
+                deadline = time.time() + 50
+                while time.time() < deadline and not code_holder.get("code"):
+                    cur = page.url or ""
+                    if cur.startswith(OAUTH_REDIRECT):
+                        q = urllib.parse.parse_qs(urllib.parse.urlparse(cur).query)
+                        if q.get("code"):
+                            code_holder["code"] = q["code"][0]
+                            break
+                    for sel in ("button:has-text('Continue')", "button:has-text('Allow')",
+                                "button:has-text('متابعة')", "button:has-text('السماح')",
+                                "text=Continue", "text=Allow", "#submit_approve_access"):
+                        try:
+                            loc = page.locator(sel).first
+                            if await loc.is_visible(timeout=250):
+                                await loc.click(timeout=2000)
+                                break
+                        except Exception:
+                            continue
+                    try:
+                        await page.wait_for_timeout(900)
+                    except Exception:
+                        break
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"browser_sso_token failed: {e}")
+        return None
+
+    code = code_holder.get("code")
+    if not code:
+        return None
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": GCLOUD_CLIENT_ID,
+                    "client_secret": GCLOUD_CLIENT_SECRET,
+                    "redirect_uri": OAUTH_REDIRECT,
+                    "grant_type": "authorization_code",
+                },
+                timeout=aiohttp.ClientTimeout(total=35),
+            ) as r:
+                j = await r.json(content_type=None)
+        return j.get("access_token")
+    except Exception as e:
+        logger.warning(f"browser token exchange failed: {e}")
+        return None
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1954,9 +2379,23 @@ async def process_task(task: Dict[str, Any]):
             session = None
             await prog.update("🔐 **فتح رابط SSO...**")
             web = GoogleWebSession()
-            await web.open_sso(sso_url)
-            await prog.update("🔑 **استخراج توكن API...**")
-            token = await web.web_access_token()
+            try:
+                await web.open_sso(sso_url)
+                await prog.update("🔑 **استخراج توكن API...**")
+                token = await web.web_access_token()
+            except BrowserRequiredError:
+                # جوجل تطلب متصفح: نجرب متصفح لو متوفر، وإلا نوقف ونطلب إيميل/كلمة سر
+                if not _playwright_available():
+                    raise
+                try:
+                    await web.close()
+                except Exception:
+                    pass
+                web = None
+                await prog.update("🌐 **فتح الرابط عبر المتصفح...**")
+                token = await browser_sso_token(sso_url)
+                if not token:
+                    raise BrowserRequiredError("المتصفح ما قدر يكمل الدخول من رابط SSO.")
             session = aiohttp.ClientSession()
 
         # 2) تحديد المشروع
@@ -1993,6 +2432,33 @@ async def process_task(task: Dict[str, Any]):
             f"🔍 السبب: {str(ade)}\n\n💡 اطلب رابط SSO جديداً.",
         )
         await info.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
+    except BrowserRequiredError as bre:
+        logger.warning(f"Task #{tid} needs browser: {bre}")
+        creds = _sso_credentials_from_url(sso_url)
+        if creds:
+            await client.send_message(
+                chat_id,
+                f"🔑 **لقيت بيانات حساب المختبر داخل الرابط — نسجّل الدخول عبر API مباشرة.**\n"
+                f"👤 `{creds[0]}`\n📦 `{project}`",
+            )
+            await info.update_task(tid, status="failed", error="browser_required", finished_at=datetime.utcnow().isoformat())
+            asyncio.create_task(auto_deploy_with_credentials(user_id, chat_id, creds[0], creds[1]))
+            return
+        try:
+            _state(user_id)["awaiting"] = "auto_email"
+        except Exception:
+            pass
+        await client.send_message(
+            chat_id,
+            f"🌐 **رابطك سليم ✅ — لكن جوجل تطلب متصفح لإكمال الدخول.**\n\n"
+            f"📦 المشروع: `{project}`\n\n"
+            f"⚡ **الحل الأسرع (بدون متصفح — بالـAPI):**\n"
+            f"1️⃣ أرسل الآن **إيميل حساب المختبر** (`student-...@qwiklabs.net`)\n"
+            f"2️⃣ ثم أرسل **كلمة السر**\n"
+            f"وأنا أسجّل الدخول عبر API وأنشر الـVLESS بثوانٍ.\n\n"
+            f"💡 الإيميل وكلمة السر تحصلهم من صفحة المختبر (Lab details / Connection details).",
+        )
+        await info.update_task(tid, status="failed", error="browser_required", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
         logger.warning(f"Task #{tid} service exists: {see}")
         await client.send_message(
