@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Auto VLESS + Login Screenshots + All Features
+Cloud Run Auto-Deploy Bot — API Engine (بدون Playwright)
 =========================================================================
-- زر "⚡ إنشاء VLESS تلقائي" للأدمن: إيميل + كلمة سر → صور لكل خطوة دخول → SSO → نشر → VLESS.
-- صور في كل خطوات الدخول (إيميل، كلمة سر، 2FA، مختبر، Start Lab، استخراج SSO).
+- كل الخطوات عبر HTTP API مباشرة (بدون متصفح):
+  1) توكن Google Cloud API  2) تحديد مشروع المختبر  3) تفعيل Cloud Run API
+  4) إنشاء الخدمة (Cloud Run v2)  5) انتظار الرابط  6) فتح الوصول العام → VLESS.
+- زر "⚡ إنشاء VLESS تلقائي" للأدمن: إيميل + كلمة سر → نشر كامل خلال ثوانٍ.
+- رابط SSO: يُفتح عبر HTTP، تُستخرج جلسة Google ثم توكن OAuth2، وبعدها نفس خطوات API.
 - كل الميزات السابقة: حاويات، دعوات، VIP، حظر، فيديوهات، GitHub، bot_info.txt.
 """
 
@@ -12,6 +15,8 @@ import asyncio
 import base64
 import io
 import json
+import ssl
+import hashlib
 import logging
 import os
 import re
@@ -21,7 +26,6 @@ import sys
 import threading
 import time
 import traceback
-import tempfile
 import shutil
 import urllib.parse
 import urllib.request
@@ -29,17 +33,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from html import unescape as html_unescape
 from typing import Optional, Dict, Any, List
 from urllib.parse import urlparse
 
 import aiohttp
 from telethon import TelegramClient, events, Button
 from telethon.tl.types import DocumentAttributeFilename, InputDocument
-from playwright.async_api import (
-    async_playwright,
-    TimeoutError as PlaywrightTimeoutError,
-    expect,
-)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CONFIG
@@ -51,14 +51,15 @@ def _env(key, default=None, required=False):
     return v
 
 class Config:
-    API_ID    = int(_env("API_ID", "0") or 0)
-    API_HASH  = _env("API_HASH", required=True)
-    BOT_TOKEN = _env("BOT_TOKEN", required=True)
+    # افتراضيات جاهزة للتشغيل المباشر (يمكن تغييرها عبر متغيرات البيئة)
+    API_ID    = int(_env("API_ID", "6") or 6)
+    API_HASH  = _env("API_HASH", "eb06d4abfb49dc3eeb1aeb98ae0f581e")
+    BOT_TOKEN = _env("BOT_TOKEN", "8811978500:AAENd_EODre4tyVveeE2Rew09J2h3ZautOo")
 
-    ADMIN_IDS: List[int] = (
-        [int(x) for x in (_env("ADMIN_IDS", "") or "").split(",") if x.strip().isdigit()]
-        or [7119011124]
-    )
+    # إذا كانت فارغة: أول مستخدم يرسل /start يصبح الأدمن تلقائياً
+    ADMIN_IDS: List[int] = [
+        int(x) for x in (_env("ADMIN_IDS", "") or "").split(",") if x.strip().isdigit()
+    ]
 
     PORT           = int(_env("PORT", "8080"))
     DATA_DIR       = Path(_env("DATA_DIR", "data")).absolute()
@@ -88,6 +89,7 @@ class Config:
     BOT_USERNAME = _env("BOT_USERNAME", "")
     REFERRAL_HOURS = int(_env("REFERRAL_HOURS", "5"))
     RUN_URL_TIMEOUT = int(_env("RUN_URL_TIMEOUT", "180"))
+    RUN_REGION     = _env("RUN_REGION", "us-central1")
 
     @classmethod
     def ensure_dirs(cls):
@@ -825,478 +827,888 @@ _ui_state: Dict[int, Dict[str, Any]] = {}
 def _state(uid: int) -> Dict[str, Any]: return _ui_state.setdefault(uid, {})
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FLOW CONTEXT
+# API ENGINE — كل الخطوات عبر HTTP فقط (بدون Playwright نهائياً)
 # ═══════════════════════════════════════════════════════════════════════════
-class FlowContext:
-    def __init__(self, page, chat_id: int, project_id: str, task_id: int, msg_id: int, is_admin: bool = False):
-        self.page, self.chat_id, self.project_id = page, chat_id, project_id
-        self.task_id, self.msg_id = task_id, msg_id
-        self.is_admin = is_admin
-        self.last_update = 0
-
-    async def check_cancel(self):
-        status = await info.get_task_status(self.task_id)
-        if status == "cancelled":
-            raise TaskCancelledError("تم إلغاء العملية.")
-
-    async def update_status(self, text: str, buttons=None):
-        await self.check_cancel()
-        if not self.msg_id: return
-        if buttons is None:
-            buttons = [[Button.inline("❌ إلغاء", data=f"cancel_{self.task_id}".encode())]]
-        try:
-            if self.is_admin:
-                path = os.path.join(Config.SCREENSHOT_DIR, f"step_{self.task_id}_{int(time.time())}.png")
-                await self.page.screenshot(path=path, full_page=False)
-                await client.edit_message(self.chat_id, self.msg_id, text, file=path, buttons=buttons)
-                try: os.remove(path)
-                except Exception: pass
-            else:
-                await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
-        except Exception:
-            try:
-                await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
-            except Exception: pass
-
-    async def send_error_photo(self, text: str, buttons=None):
-        try:
-            path = os.path.join(Config.SCREENSHOT_DIR, f"err_{self.task_id}_{int(time.time())}.png")
-            await self.page.screenshot(path=path, full_page=False)
-            await client.send_message(self.chat_id, text, file=path, buttons=buttons)
-            try: os.remove(path)
-            except Exception: pass
-        except Exception:
-            try:
-                await client.send_message(self.chat_id, text, buttons=buttons)
-            except Exception:
-                pass
-
-    async def verify_page(self, expected_keywords: list, step_name: str):
-        for attempt in range(3):
-            url = self.page.url.lower()
-            content = (await self.page.content()).lower()
-
-            if "signin/rejected" in url or "couldn't sign you in" in content:
-                raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
-            if "accounts.google.com/v3/signin/identifier" in url or "accounts.google.com/signin/v2/identifier" in url:
-                raise AccountDeletedError("الحساب محذوف أو غير موجود.")
-            if "workspacetermsofservice" in url or "welcome to your new account" in content:
-                return
-            if "accounts.google.com" in url:
-                if "couldn't find your google account" in content or "تعذر العثور على حسابك" in content:
-                    raise AccountDeletedError("الحساب محذوف أو غير موجود.")
-                if "verify it's you" in content or "2-step verification" in content:
-                    raise GoogleVerifyError("جوجل تطلب التحقق.")
-                await self.page.wait_for_timeout(2000)
-                continue
-            if any(k in url or k in content for k in expected_keywords):
-                return
-            logger.info(f"verify_page({step_name}) attempt {attempt+1}: URL={self.page.url}")
-            await self.page.wait_for_timeout(2000)
-
-        raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
-
+#
+# التسلسل:
+#   1) توكن Cloud Platform  : تسجيل دخول Google API (Android Auth)  أو  جلسة SSO (OAuth2)
+#   2) المشروع              : Cloud Resource Manager API
+#   3) تفعيل Cloud Run      : Service Usage API
+#   4) إنشاء الخدمة + انتظار: Cloud Run Admin API v2
+#   5) فتح الوصول العام     : Cloud Run Admin API v1 IAM
+#   6) استخراج رابط run.app → VLESS
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO
-# ═══════════════════════════════════════════════════════════════════════════
-async def _accept_workspace_terms(flow: FlowContext) -> bool:
-    for frame in flow.page.frames:
-        for selector in [
-            "text=I understand", "button:has-text('I understand')",
-            "text=Agree", "button:has-text('Accept')",
-        ]:
-            try:
-                btn = frame.locator(selector).first
-                if await btn.is_visible(timeout=1000):
-                    await btn.click()
-                    return True
-            except Exception:
-                continue
-    return False
 
-async def step1_open_and_welcome(flow: FlowContext):
-    await flow.update_status("⏳ **[1/6] فتح الرابط...**")
-    await flow.page.wait_for_timeout(500)
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
 
-    await flow.verify_page(
-        ["cloudskillsboost", "console.cloud.google.com", "qwiklabs", "skills.google", "accounts.google.com"],
-        "الترحيب"
+# Google Cloud SDK (gcloud) OAuth client — عميل عام معروف (Installed App)
+GCLOUD_CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
+GCLOUD_CLIENT_SECRET = "d-FL95Q19q7MQmFpd7hHD0Ty"
+OAUTH_REDIRECT = "http://localhost:8085/"
+CLOUD_SCOPE = "openid email https://www.googleapis.com/auth/cloud-platform"
+
+# مفتاح Google العام (Play Services 7.3.29) المستخدم في تسجيل دخول Android
+_GAIA_RSA_N = int(
+    "ca26ff56bfbf495b94ed946ebb7ad09da072e5d296318541"
+    "781cc995af7962c4c28ea9af0822de224865da1dca129942"
+    "b356a799ca277b2b4577145be175043ddb684546726120a9"
+    "a2d950d0639b4e7ba4a448d7a901d18a69786c79a8843942"
+    "32b3b11f044d06ca2cd5a0458d1044d573df890c251dcffc"
+    "b8076b1ffaae67f9",
+    16,
+)
+_GAIA_RSA_E = 65537
+_ANDROID_CLIENT_SIG = "38918a453d07199354f8b19af05ec6562ced5788"
+
+# توكن لكل مهمة (يُستخدم في مسار «إنشاء VLESS تلقائي» بعد تسجيل الدخول عبر API)
+_task_tokens: Dict[int, str] = {}
+# آخر توكن لكل مستخدم (يُعاد استخدامه لروابط SSO خلال صلاحيته)
+_user_tokens: Dict[int, Dict[str, Any]] = {}
+
+
+def _remember_token(uid: int, token: str, ttl: int = 2700):
+    _user_tokens[int(uid)] = {"token": token, "exp": time.time() + ttl}
+
+
+def _get_user_token(uid: int) -> Optional[str]:
+    item = _user_tokens.get(int(uid))
+    if item and item.get("exp", 0) > time.time():
+        return item.get("token")
+    return None
+
+
+class CloudApiError(Exception):
+    """خطأ من Google Cloud API."""
+
+    def __init__(self, message: str, status: int = 0, payload: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload or {}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# 1) RSA-OAEP (SHA-1) — تسجيل دخول Google API بدون متصفح
+# ───────────────────────────────────────────────────────────────────────────
+def _mgf1_sha1(seed: bytes, length: int) -> bytes:
+    out = b""
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha1(seed + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    return out[:length]
+
+
+def _rsa_oaep_sha1_encrypt(message: bytes, n: int, e: int) -> bytes:
+    """RSAES-OAEP (SHA-1) — نفس ما يستخدمه تسجيل دخول Android."""
+    k = (n.bit_length() + 7) // 8
+    hlen = 20  # SHA-1
+    if len(message) > k - 2 * hlen - 2:
+        raise ValueError("message too long")
+    lhash = hashlib.sha1(b"").digest()
+    ps = b"\x00" * (k - len(message) - 2 * hlen - 2)
+    db = lhash + ps + b"\x01" + message
+    seed = os.urandom(hlen)
+    db_mask = _mgf1_sha1(seed, k - hlen - 1)
+    masked_db = bytes(a ^ b for a, b in zip(db, db_mask))
+    seed_mask = _mgf1_sha1(masked_db, hlen)
+    masked_seed = bytes(a ^ b for a, b in zip(seed, seed_mask))
+    em = b"\x00" + masked_seed + masked_db
+    c_int = pow(int.from_bytes(em, "big"), e, n)
+    return c_int.to_bytes(k, "big")
+
+
+def _android_encrypted_passwd(email: str, password: str) -> str:
+    n_bytes = _GAIA_RSA_N.to_bytes((_GAIA_RSA_N.bit_length() + 7) // 8, "big")
+    e_bytes = _GAIA_RSA_E.to_bytes((_GAIA_RSA_E.bit_length() + 7) // 8, "big")
+    struct = b"\x00\x00\x00\x80" + n_bytes + b"\x00\x00\x00\x03" + e_bytes
+    sig = bytearray(b"\x00")
+    sig.extend(hashlib.sha1(struct).digest()[:4])
+    sig.extend(
+        _rsa_oaep_sha1_encrypt(
+            (email + "\x00" + password).encode("utf-8"), _GAIA_RSA_N, _GAIA_RSA_E
+        )
     )
+    return base64.urlsafe_b64encode(bytes(sig)).decode("ascii")
 
-    url_now = flow.page.url.lower()
-    content = (await flow.page.content()).lower()
 
-    if "signin/rejected" in url_now or "couldn't sign you in" in content:
-        raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
+_android_ssl_ctx: Optional[ssl.SSLContext] = None
 
-    if "workspacetermsofservice" in url_now or "welcome to your new account" in content:
-        await flow.update_status("📜 **[1/6] قبول شروط Workspace...**")
-        clicked = await _accept_workspace_terms(flow)
-        if not clicked:
-            try: await flow.page.keyboard.press("Enter")
-            except Exception: pass
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=12000)
 
-    await flow.update_status("👋 **[2/6] تجاوز الترحيب...**")
-    try:
-        await flow.page.wait_for_selector("button, a[role='button'], [role='button']", timeout=3000)
-    except Exception:
-        pass
-    await flow.page.keyboard.press("Enter")
-    try:
-        btn = flow.page.locator("text='I understand'")
-        if await btn.is_visible(timeout=1200):
-            await btn.click()
-    except Exception:
-        pass
+def _get_android_ssl_context() -> ssl.SSLContext:
+    """سياق TLS مثل ما يحتاجه Google Auth (بدون ALPN — وإلا يرجع 403)."""
+    global _android_ssl_ctx
+    if _android_ssl_ctx is not None:
+        return _android_ssl_ctx
 
-async def step2_accept_tos(flow: FlowContext):
-    await flow.update_status("📜 **[2/6] قبول الشروط...**")
-    try:
-        agree = flow.page.get_by_role("button", name=re.compile("Agree and continue", re.I))
-        await agree.wait_for(state="visible", timeout=5000)
-        boxes = flow.page.get_by_role("checkbox")
-        await boxes.nth(0).click()
-        await asyncio.sleep(0.2)
-        if await boxes.count() > 1:
-            await boxes.nth(1).click()
-        await agree.click()
-        await flow.page.wait_for_load_state("domcontentloaded", timeout=10000)
-    except Exception:
-        pass
-
-async def step3_enable_api(flow: FlowContext, image: str):
-    await flow.update_status(f"🔌 **[3/6] تفعيل Cloud Run API...**\n📦 `{flow.project_id}`")
-    url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-    await flow.page.wait_for_timeout(2000)
-    await flow.verify_page(["run.googleapis.com", "cloud console", "apis"], "تفعيل API")
-
-    enable_btn = flow.page.get_by_role("button", name=re.compile("Enable", re.I))
-    manage_btn = flow.page.get_by_role("button", name=re.compile("Manage", re.I))
-    disable_txt = flow.page.get_by_text(re.compile("Disable API", re.I))
-
-    try:
-        await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=10000)
-    except Exception:
-        body_text = (await flow.page.content()).lower()
-        if "disable api" in body_text or "manage" in body_text:
+    class _NoALPNContext(ssl.SSLContext):
+        def set_alpn_protocols(self, alpn_protocols):  # noqa: D401
             return
-        raise Exception("لم يظهر زر Enable/Manage")
 
+    ctx = _NoALPNContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
     try:
-        if await manage_btn.is_visible():
-            return
+        ctx.options &= ~ssl.OP_NO_TICKET
     except Exception:
         pass
-
-    clicked = False
-    for attempt in range(3):
-        try:
-            res = await flow.page.evaluate("""() => {
-                const btns = Array.from(document.querySelectorAll('button'));
-                const b = btns.find(x => /^enable$/i.test((x.innerText || '').trim()));
-                if (b) { b.click(); return true; }
-                return false;
-            }""")
-            if res:
-                clicked = True
-                break
-        except Exception as e:
-            logger.warning(f"step3 JS click attempt {attempt+1} failed: {e}")
-        await flow.page.wait_for_timeout(800)
-
-    if not clicked:
-        try:
-            await enable_btn.click(force=True, timeout=6000)
-        except Exception as e:
-            raise Exception(f"فشل الضغط على Enable: {e}")
-
+    ctx.load_default_certs()
     try:
-        await expect(manage_btn.or_(disable_txt)).to_be_visible(timeout=60000)
-    except Exception:
-        logger.warning("Manage/Disable لم يظهر بعد التفعيل، نكمل")
-
-async def step4_create_service(flow: FlowContext, image: str):
-    await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`\n🐳 `{image}`")
-    url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-    await flow.page.wait_for_timeout(2500)
-
-    try:
-        await flow.page.keyboard.press("Escape")
+        ctx.set_ciphers(
+            "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:"
+            "ECDH+AES:DH+AES:RSA+AESGCM:RSA+AES:!aNULL:!eNULL:!MD5:!DSS"
+        )
     except Exception:
         pass
-    await flow.page.wait_for_timeout(500)
+    _android_ssl_ctx = ctx
+    return ctx
 
+
+async def _gaia_auth(data: Dict[str, str]) -> Dict[str, str]:
+    """طلب واحد إلى android.clients.google.com/auth وإرجاع حقول الرد."""
+    headers = {
+        "Accept-Encoding": "identity",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "GoogleAuth/1.4",
+    }
+    ctx = _get_android_ssl_context()
     try:
-        body = (await flow.page.content()).lower()
-        if "container image url" not in body and "container image" not in body:
-            await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            await flow.page.wait_for_timeout(2000)
-    except Exception:
-        pass
-
-    await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
-
-    try:
-        body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text or "service already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
-    except ServiceExistsError:
-        raise
-    except Exception:
-        pass
-
-    typed = False
-    for attempt in range(3):
-        try:
-            label = flow.page.get_by_text("Container Image URL").first
-            await label.click(timeout=6000)
-            await flow.page.wait_for_timeout(200)
-            await flow.page.keyboard.type(image, delay=15)
-            typed = True
-            break
-        except PlaywrightTimeoutError:
-            try:
-                await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                await flow.page.wait_for_timeout(1500)
-            except Exception:
-                pass
-        except Exception:
-            await flow.page.wait_for_timeout(800)
-
-    if not typed:
-        body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
-        raise Exception("فشل الوصول إلى حقل Container Image URL.")
-
-    await flow.page.wait_for_timeout(1800)
-
-    try:
-        radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
-        if await radio.is_visible(timeout=1500):
-            await radio.click()
-    except Exception:
-        pass
-
-    try:
-        await flow.page.get_by_role("radio", name="Allow public access").click(timeout=2000)
-    except Exception:
-        pass
-
-    try:
-        await flow.page.get_by_role("button", name="Hide").click(timeout=1000)
-    except Exception:
-        pass
-
-    await flow.page.keyboard.press("End")
-    await flow.page.wait_for_timeout(800)
-
-    try:
-        await flow.page.get_by_role("button", name="Create").click(force=True)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                "https://android.clients.google.com/auth",
+                data=data,
+                headers=headers,
+                ssl=ctx,
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as r:
+                text = await r.text(errors="replace")
     except Exception as e:
-        body_text = (await flow.page.content()).lower()
-        if "already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
-        raise Exception(f"فشل الضغط على Create: {e}")
+        raise AccountError(f"فشل الاتصال بخدمة Google: {e}")
 
-    started = False
-    deadline = time.time() + 15
-    while time.time() < deadline:
-        await flow.page.wait_for_timeout(600)
-        cur_url = flow.page.url.lower()
-        body_text = (await flow.page.content()).lower()
+    out: Dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            out[k.strip()] = v.strip()
+    return out
 
-        if "already exists" in body_text or "service already exists" in body_text:
-            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
 
-        if ("/run/detail" in cur_url or "/run/services" in cur_url
-                or ("run.app" in body_text and 'href="http' in body_text)
-                or "deploying" in body_text):
-            started = True
-            break
+def _gaia_error(res: Dict[str, str]) -> str:
+    return (res.get("Error") or res.get("error") or "").strip()
 
-        if "error" in body_text and "create" not in cur_url:
-            started = True
-            break
 
-    if not started:
-        raise ServiceExistsError("لم يبدأ النشر (الخدمة موجودة مسبقاً).")
+def _raise_gaia_error(err: str, res: Dict[str, str]):
+    low = err.lower()
+    if low == "badauthentication":
+        raise AccountError("الإيميل أو كلمة السر خطأ.")
+    if "needsbrowser" in low or "browser" in low or "captcha" in low or "challenge" in low:
+        raise GoogleVerifyError(
+            "جوجل طلبت تحققاً إضافياً (2FA / كابتشا). استخدم حساباً بدون تحقق ثنائي."
+        )
+    if "deleted" in low or "disabled" in low:
+        raise AccountDeletedError("الحساب محذوف أو معطّل.")
+    info = res.get("Info") or ""
+    raise AccountError(f"فشل تسجيل الدخول: {err or 'خطأ غير معروف'} {info}".strip())
 
-async def step5_wait_deploy(flow: FlowContext) -> str:
-    await flow.update_status(f"⏳ **[5/6] انتظار الرابط...**\n📦 `{flow.project_id}`")
 
-    try:
-        loc = flow.page.locator('a[href*="run.app"]')
-        await loc.first.wait_for(state="visible", timeout=Config.RUN_URL_TIMEOUT * 1000)
-        href = await loc.first.get_attribute("href")
-        if href:
-            return href
-    except Exception:
-        pass
+async def google_api_login(email: str, password: str) -> str:
+    """
+    تسجيل دخول Google عبر API فقط (بدون متصفح) وإرجاع access token
+    بصلاحية cloud-platform.
 
-    deadline = time.time() + Config.RUN_URL_TIMEOUT
-    while time.time() < deadline:
-        await flow.check_cancel()
+    الخطوتان: master token (ac2dm) ثم oauth2:<scope>.
+    """
+    email = (email or "").strip()
+    android_id = hashlib.sha1(email.lower().encode("utf-8")).hexdigest()[:16]
+
+    master_data = {
+        "accountType": "HOSTED_OR_GOOGLE",
+        "Email": email,
+        "has_permission": "1",
+        "add_account": "1",
+        "EncryptedPasswd": _android_encrypted_passwd(email, password),
+        "service": "ac2dm",
+        "source": "android",
+        "androidId": android_id,
+        "device_country": "us",
+        "operatorCountry": "us",
+        "lang": "en",
+        "sdk_version": "17",
+        "google_play_services_version": "240913000",
+        "client_sig": _ANDROID_CLIENT_SIG,
+        "callerSig": _ANDROID_CLIENT_SIG,
+        "droidguard_results": "dummy123",
+    }
+    res = await _gaia_auth(master_data)
+    if not res.get("Token"):
+        _raise_gaia_error(_gaia_error(res) or "unknown", res)
+    master = res["Token"]
+
+    oauth_data = {
+        "accountType": "HOSTED_OR_GOOGLE",
+        "Email": email,
+        "has_permission": "1",
+        "EncryptedPasswd": master,
+        "service": "oauth2:https://www.googleapis.com/auth/cloud-platform",
+        "source": "android",
+        "androidId": android_id,
+        "app": "com.google.android.gms",
+        "client_sig": _ANDROID_CLIENT_SIG,
+        "device_country": "us",
+        "operatorCountry": "us",
+        "lang": "en",
+        "sdk_version": "17",
+        "google_play_services_version": "240913000",
+    }
+    res2 = await _gaia_auth(oauth_data)
+    token = res2.get("Auth") or res2.get("Token")
+    if not token:
+        _raise_gaia_error(_gaia_error(res2) or "unknown", res2)
+    return token
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# 2) جلسة SSO (كوكيز) → توكن API عبر OAuth2 code flow
+# ───────────────────────────────────────────────────────────────────────────
+def _parse_attrs(tag_attrs: str) -> Dict[str, str]:
+    attrs: Dict[str, str] = {}
+    for m in re.finditer(
+        r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|\'([^\']*)\'|([^\s>]+))', tag_attrs
+    ):
+        key = m.group(1).lower()
+        val = m.group(3) if m.group(3) is not None else (
+            m.group(4) if m.group(4) is not None else m.group(5)
+        )
+        attrs[key] = val or ""
+    return attrs
+
+
+def _pick_consent_form(page_html: str) -> Optional[Dict[str, Any]]:
+    """يلتقط نموذج الموافقة (HTML form) من صفحة Google OAuth consent."""
+    best: Optional[Dict[str, Any]] = None
+    best_score = -99
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form\s*>", page_html, re.S | re.I):
+        attrs = _parse_attrs(m.group(1))
+        inner = m.group(2)
+        data: Dict[str, str] = {}
+        button: Optional[Dict[str, str]] = None
+        for im in re.finditer(r"<(input|button)\b([^>]*)>", inner, re.I):
+            tag = im.group(1).lower()
+            a = _parse_attrs(im.group(2))
+            name = a.get("name")
+            if not name:
+                continue
+            typ = (a.get("type") or ("submit" if tag == "button" else "text")).lower()
+            if typ in ("submit", "button", "image", "reset"):
+                if button is None and typ != "reset":
+                    button = {"name": name, "value": html_unescape(a.get("value", ""))}
+                continue
+            data[name] = html_unescape(a.get("value", ""))
+        action = html_unescape(attrs.get("action", ""))
+        low = action.lower()
+        score = 0
+        if "approval" in low:
+            score += 6
+        if "oauth2" in low:
+            score += 2
+        if "consent" in low:
+            score += 2
+        if "signin" in low or "challenge" in low:
+            score -= 3
+        if button:
+            score += 2
+        if score > best_score and (action or data):
+            best_score = score
+            best = {"action": action or "", "data": data, "button": button}
+    if best is None or best_score < 0:
+        return None
+    return best
+
+
+class GoogleWebSession:
+    """جلسة HTTP بكوكيز Google: تفتح رابط SSO ثم تجيب توكن API."""
+
+    def __init__(self):
+        self.jar = aiohttp.CookieJar(unsafe=True)
+        self.session = aiohttp.ClientSession(
+            cookie_jar=self.jar,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        self.final_url = ""
+        self.html = ""
+
+    async def close(self):
         try:
-            url_in_page = await flow.page.evaluate("""() => {
-                const links = Array.from(document.querySelectorAll('a[href*="run.app"]'));
-                if (links.length > 0) return links[0].href;
-                const txt = document.body.innerText || '';
-                const m = txt.match(/https?:\\/\\/[a-z0-9.\\-]+\\.run\\.app[^\\s"'<>]*/i);
-                return m ? m[0] : null;
-            }""")
-            if url_in_page:
-                return url_in_page
+            await self.session.close()
         except Exception:
             pass
-        await flow.page.wait_for_timeout(600)
 
-    raise Exception("لم يظهر رابط run.app.")
+    async def follow(self, url: str, max_hops: int = 15):
+        """GET مع متابعة redirect يدوياً (عشان نمسك كل الكوكيز)."""
+        cur = url
+        status, text = 0, ""
+        for _ in range(max_hops):
+            async with self.session.get(
+                cur, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=35)
+            ) as r:
+                status = r.status
+                loc = r.headers.get("Location")
+                if status in (301, 302, 303, 307, 308) and loc:
+                    cur = urllib.parse.urljoin(cur, loc)
+                    continue
+                self.final_url = str(r.url)
+                text = await r.text(errors="replace")
+                self.html = text
+                return status, text
+        self.final_url = cur
+        self.html = text
+        return status, text
 
-async def step6_finalize(flow: FlowContext, deploy_url: str):
-    await flow.update_status("✅ **[6/6] اكتمل النشر!**")
-    await asyncio.sleep(0.5)
+    async def open_sso(self, sso_url: str) -> None:
+        await self.follow(sso_url)
+        low_url = self.final_url.lower()
+        low_html = self.html.lower()
+        if ("accounts.google.com/v3/signin" in low_url
+                or "accounts.google.com/signin" in low_url
+                or "/signin/identifier" in low_url):
+            raise AccountDeletedError("الرابط يحتاج تسجيل دخول (منتهي الصلاحية).")
+        if "signin/rejected" in low_url or "couldn't sign you in" in low_html:
+            raise AccountDeletedError("رابط SSO منتهي الصلاحية أو محظور.")
 
-# ═══════════════════════════════════════════════════════════════════════════
-# LOGIN SCREENSHOT HELPER + GOOGLE LOGIN + EXTRACT SSO
-# ═══════════════════════════════════════════════════════════════════════════
-async def _shot(page, chat_id: int, caption: str):
+    async def _submit_consent(self, action: str, referer: str,
+                              form: Dict[str, Any]) -> Optional[str]:
+        payloads = []
+        base = dict(form.get("data") or {})
+        btn = form.get("button")
+        if btn and btn.get("name"):
+            d = dict(base)
+            d[btn["name"]] = btn.get("value", "")
+            payloads.append(d)
+        payloads.append(base)
+        seen = []
+        for data in payloads:
+            if data in seen:
+                continue
+            seen.append(data)
+            async with self.session.post(
+                action,
+                data=data,
+                allow_redirects=False,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://accounts.google.com",
+                    "Referer": referer,
+                },
+                timeout=aiohttp.ClientTimeout(total=35),
+            ) as pr:
+                ploc = pr.headers.get("Location")
+                if ploc:
+                    return urllib.parse.urljoin(action, ploc)
+                await pr.read()
+        return None
+
+    async def _oauth_code(self) -> str:
+        auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+            "client_id": GCLOUD_CLIENT_ID,
+            "redirect_uri": OAUTH_REDIRECT,
+            "response_type": "code",
+            "scope": CLOUD_SCOPE,
+            "access_type": "offline",
+            "prompt": "consent",
+            "include_granted_scopes": "true",
+            "hl": "en",
+        })
+        cur = auth_url
+
+        for _step in range(10):
+            async with self.session.get(
+                cur,
+                allow_redirects=False,
+                headers={"Referer": "https://console.cloud.google.com/"},
+                timeout=aiohttp.ClientTimeout(total=35),
+            ) as r:
+                loc = r.headers.get("Location")
+                body = "" if loc else await r.text(errors="replace")
+
+            if loc:
+                nxt = urllib.parse.urljoin(cur, loc)
+                if nxt.startswith(OAUTH_REDIRECT):
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
+                    if q.get("code"):
+                        return q["code"][0]
+                    raise GoogleVerifyError(
+                        f"تعذرت الموافقة على الصلاحيات: {q.get('error', ['error'])[0]}"
+                    )
+                low = nxt.lower()
+                if ("accounts.google.com/v3/signin" in low or "/signin/identifier" in low
+                        or "accounts.google.com/signin" in low):
+                    raise AccountDeletedError("جلسة Google غير مسجّلة الدخول.")
+                cur = nxt
+                continue
+
+            form = _pick_consent_form(body)
+            if not form:
+                raise GoogleVerifyError("ما قدرت أكمل خطوة الموافقة تلقائياً على الصلاحيات.")
+
+            action = urllib.parse.urljoin(cur, form.get("action") or "")
+            nxt = await self._submit_consent(action, cur, form)
+            if not nxt:
+                raise GoogleVerifyError("رفضت صفحة الموافقة الطلب التلقائي.")
+            if nxt.startswith(OAUTH_REDIRECT):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
+                if q.get("code"):
+                    return q["code"][0]
+                raise GoogleVerifyError(
+                    f"تعذرت الموافقة على الصلاحيات: {q.get('error', ['error'])[0]}"
+                )
+            cur = nxt
+
+        raise GoogleVerifyError("تعذر الحصول على كود الموافقة (خطوات كثيرة).")
+
+    async def web_access_token(self) -> str:
+        code = await self._oauth_code()
+        async with self.session.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GCLOUD_CLIENT_ID,
+                "client_secret": GCLOUD_CLIENT_SECRET,
+                "redirect_uri": OAUTH_REDIRECT,
+                "grant_type": "authorization_code",
+            },
+            timeout=aiohttp.ClientTimeout(total=35),
+        ) as r:
+            text = await r.text(errors="replace")
+        try:
+            j = json.loads(text)
+        except Exception:
+            j = {}
+        tok = j.get("access_token")
+        if not tok:
+            raise CloudApiError(
+                "فشل تحويل كود الموافقة إلى توكن: "
+                f"{j.get('error_description') or j.get('error') or text[:200]}"
+            )
+        return tok
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# 3) Google Cloud REST APIs
+# ───────────────────────────────────────────────────────────────────────────
+def _gapi_err_msg(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    err = payload.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("status") or "")
+    if isinstance(err, str):
+        return err
+    return str(payload.get("message") or "")
+
+
+async def gapi(session: aiohttp.ClientSession, token: str, method: str, url: str,
+               *, json_body: Any = None, params: Optional[Dict[str, Any]] = None,
+               timeout: int = 90, retries: int = 2) -> Dict[str, Any]:
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+
+    attempt = 0
+    while True:
+        try:
+            async with session.request(
+                method, url, headers=headers, params=params, json=json_body,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as r:
+                status = r.status
+                raw = await r.text()
+        except aiohttp.ClientError as e:
+            if attempt < retries:
+                attempt += 1
+                await asyncio.sleep(1.2 * attempt)
+                continue
+            raise CloudApiError(f"تعذر الاتصال بـ Google API: {e}")
+
+        payload: Dict[str, Any] = {}
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                payload = {"raw": raw[:300]}
+
+        if (status >= 500 or status == 429) and attempt < retries:
+            attempt += 1
+            await asyncio.sleep(1.5 * attempt)
+            continue
+
+        if status >= 400:
+            msg = _gapi_err_msg(payload) or f"HTTP {status}"
+            if status == 401:
+                raise CloudApiError("التوكن غير صالح أو منتهي (401).", status=status, payload=payload)
+            raise CloudApiError(msg, status=status, payload=payload)
+
+        return payload
+
+
+def _project_id_of(p: Dict[str, Any]) -> str:
+    pid = p.get("projectId") or p.get("project_id")
+    if pid:
+        return str(pid)
+    name = str(p.get("name") or "")
+    if name.startswith("projects/"):
+        return name.split("/", 1)[1]
+    return ""
+
+
+async def api_can_access_project(session: aiohttp.ClientSession, token: str, project: str) -> bool:
+    """هل التوكن يقدر يشوف هذا المشروع؟ (لتفادي استخدام توكن حساب ثاني)."""
     try:
-        path = os.path.join(Config.SCREENSHOT_DIR, f"login_{int(time.time())}.png")
-        await page.screenshot(path=path, full_page=False)
-        await client.send_message(chat_id, caption, file=path)
-        try: os.remove(path)
-        except Exception: pass
+        await gapi(session, token, "GET",
+                   f"https://cloudresourcemanager.googleapis.com/v1/projects/{project}")
+        return True
+    except CloudApiError as e:
+        if e.status in (403, 404):
+            return False
+        return True
+
+
+def pick_project(projects: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """يختار مشروع المختبر (qwiklabs-gcp-*) النشط والأحدث."""
+    items = list(projects or [])
+    actives = [p for p in items if str(p.get("lifecycleState") or p.get("state") or "ACTIVE").upper() == "ACTIVE"]
+    pool = actives or items
+    if not pool:
+        return None
+    ql = [p for p in pool if _project_id_of(p).startswith("qwiklabs-gcp-")]
+    pool = ql or pool
+    pool.sort(key=lambda p: str(p.get("createTime") or p.get("create_time") or ""), reverse=True)
+    return pool[0]
+
+
+async def api_list_projects(session: aiohttp.ClientSession, token: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    try:
+        data = await gapi(
+            session, token, "GET",
+            "https://cloudresourcemanager.googleapis.com/v1/projects",
+            params={"pageSize": 200},
+        )
+        items = list(data.get("projects") or [])
+    except CloudApiError as e:
+        if e.status not in (400, 403):
+            raise
+    if not items:
+        data = await gapi(
+            session, token, "GET",
+            "https://cloudresourcemanager.googleapis.com/v3/projects:search",
+            params={"pageSize": 200},
+        )
+        items = list(data.get("projects") or [])
+    return items
+
+
+async def api_enable_run(session: aiohttp.ClientSession, token: str, project: str) -> bool:
+    """تفعيل run.googleapis.com — يرجع True إذا فعّلها الآن."""
+    base = f"https://serviceusage.googleapis.com/v1/projects/{project}/services/run.googleapis.com"
+    try:
+        svc = await gapi(session, token, "GET", base)
+        if str(svc.get("state") or "").upper() == "ENABLED":
+            return False
+    except CloudApiError as e:
+        if e.status not in (403, 404):
+            raise
+
+    op = await gapi(session, token, "POST", base + ":enable", json_body={})
+    op_name = op.get("name")
+    if op_name:
+        deadline = time.time() + 150
+        while not op.get("done"):
+            if time.time() > deadline:
+                raise CloudApiError("انتهت مهلة تفعيل Cloud Run API.")
+            await asyncio.sleep(1.5)
+            op = await gapi(
+                session, token, "GET", f"https://serviceusage.googleapis.com/v1/{op_name}"
+            )
+        if op.get("error"):
+            raise CloudApiError(
+                _gapi_err_msg({"error": op["error"]}) or "فشل تفعيل Cloud Run API."
+            )
+    return True
+
+
+async def api_create_run_service(session: aiohttp.ClientSession, token: str, project: str,
+                                 region: str, name: str, image: str) -> None:
+    parent = f"https://run.googleapis.com/v2/projects/{project}/locations/{region}"
+    body = {
+        "template": {"containers": [{"image": image}]},
+        "ingress": "INGRESS_TRAFFIC_ALL",
+    }
+    try:
+        op = await gapi(
+            session, token, "POST", parent + "/services",
+            params={"serviceId": name}, json_body=body, timeout=90,
+        )
+    except CloudApiError as e:
+        low = str(e).lower()
+        if e.status == 409 or "already exists" in low:
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
+        raise
+
+    op_name = op.get("name")
+    if not op_name:
+        return
+    if not op_name.startswith("projects/"):
+        op_name = f"projects/{project}/locations/{region}/operations/{op_name}"
+
+    deadline = time.time() + 240
+    while not op.get("done"):
+        if time.time() > deadline:
+            raise CloudApiError("انتهت مهلة إنشاء الخدمة.")
+        await asyncio.sleep(1.5)
+        op = await gapi(session, token, "GET", f"https://run.googleapis.com/v2/{op_name}")
+
+    if op.get("error"):
+        msg = _gapi_err_msg({"error": op["error"]}) or ""
+        if "already exists" in msg.lower():
+            raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
+        raise CloudApiError(msg or "فشل إنشاء خدمة Cloud Run.")
+
+
+async def api_get_service(session: aiohttp.ClientSession, token: str, project: str,
+                          region: str, name: str) -> Dict[str, Any]:
+    url = f"https://run.googleapis.com/v2/projects/{project}/locations/{region}/services/{name}"
+    return await gapi(session, token, "GET", url)
+
+
+async def api_wait_service_ready(session: aiohttp.ClientSession, token: str, project: str,
+                                 region: str, name: str,
+                                 prog: Optional["Progress"] = None,
+                                 timeout: Optional[int] = None) -> str:
+    timeout = timeout or Config.RUN_URL_TIMEOUT
+    deadline = time.time() + timeout
+    last_msg = ""
+    while time.time() < deadline:
+        if prog:
+            await prog.check_cancel()
+        try:
+            svc = await api_get_service(session, token, project, region, name)
+        except CloudApiError as e:
+            if e.status == 404:
+                await asyncio.sleep(2)
+                continue
+            raise
+
+        uri = svc.get("uri") or ((svc.get("status") or {}).get("url")) or ""
+        conditions = (svc.get("status") or {}).get("conditions") or []
+        ready = False
+        err_msg = ""
+        for c in conditions:
+            if c.get("type") == "Ready":
+                st = str(c.get("status"))
+                if st == "True":
+                    ready = True
+                elif st == "False":
+                    err_msg = str(c.get("message") or "")
+        if ready and uri:
+            return uri
+        if err_msg:
+            last_msg = err_msg
+            low = err_msg.lower()
+            if "image" in low or "failed" in low or "error" in low or "denied" in low:
+                raise CloudApiError(f"فشل تشغيل الخدمة: {err_msg[:300]}")
+        await asyncio.sleep(2)
+    raise CloudApiError(f"لم يظهر رابط الخدمة خلال المهلة. {last_msg}".strip()[:400])
+
+
+async def api_set_public_invoker(session: aiohttp.ClientSession, token: str,
+                                 project: str, region: str, name: str) -> None:
+    base = f"https://run.googleapis.com/v1/projects/{project}/locations/{region}/services/{name}"
+    pol = await gapi(session, token, "POST", base + ":getIamPolicy", json_body={})
+    bindings = list(pol.get("bindings") or [])
+    found = False
+    for b in bindings:
+        if b.get("role") == "roles/run.invoker":
+            members = list(b.get("members") or [])
+            if "allUsers" not in members:
+                members.append("allUsers")
+            b["members"] = members
+            found = True
+    if not found:
+        bindings.append({"role": "roles/run.invoker", "members": ["allUsers"]})
+    policy: Dict[str, Any] = {"bindings": bindings}
+    if pol.get("etag"):
+        policy["etag"] = pol["etag"]
+    if pol.get("version"):
+        policy["version"] = pol["version"]
+    await gapi(session, token, "POST", base + ":setIamPolicy", json_body={"policy": policy})
+
+
+def build_service_name(image: str) -> str:
+    """اسم خدمة Cloud Run مشتق من اسم الصورة (نفس اللي يسويه كونسول)."""
+    part = (image or "").split("@")[0].split("/")[-1]
+    part = part.split(":")[0]
+    name = re.sub(r"[^a-z0-9-]+", "-", part.lower()).strip("-")
+    if not name or not name[0].isalpha():
+        name = ("svc-" + name) if name else "vless-svc"
+    name = name[:49].strip("-")
+    return name or "vless-svc"
+
+
+class Progress:
+    """تحديث رسالة تلجرام أثناء خطوات النشر + دعم الإلغاء."""
+
+    def __init__(self, chat_id: int, msg_id: int, task_id: int):
+        self.chat_id = chat_id
+        self.msg_id = msg_id
+        self.task_id = task_id
+        self._last_text = ""
+
+    async def check_cancel(self):
+        if await info.get_task_status(self.task_id) == "cancelled":
+            raise TaskCancelledError("تم إلغاء العملية.")
+
+    async def update(self, text: str, buttons=None):
+        await self.check_cancel()
+        if not self.msg_id:
+            return
+        if text == self._last_text:
+            return
+        self._last_text = text
+        try:
+            if buttons is None:
+                buttons = [[Button.inline("❌ إلغاء", data=f"cancel_{self.task_id}".encode())]]
+            await client.edit_message(self.chat_id, self.msg_id, text, buttons=buttons)
+        except Exception:
+            pass
+
+
+async def api_check_live(session: aiohttp.ClientSession, uri: str, wait: int = 30) -> bool:
+    """يتأكد أن رابط الخدمة يرد فعلاً (بدل ما يسلّمه وهو طايح)."""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            async with session.get(uri, timeout=aiohttp.ClientTimeout(total=12)) as r:
+                await r.read()
+                if r.status < 500:
+                    return True
+        except Exception:
+            pass
+        await asyncio.sleep(2)
+    return False
+
+
+async def cloud_deploy(session: aiohttp.ClientSession, token: str, project: str, image: str,
+                       prog: Optional[Progress] = None,
+                       region: Optional[str] = None) -> str:
+    """كل خطوات النشر عبر API — يرجع رابط الخدمة (https://...run.app)."""
+    region = (region or Config.RUN_REGION or "us-central1").strip()
+    svc_name = build_service_name(image)
+
+    if prog:
+        await prog.update(f"🔌 **[1/4] تفعيل Cloud Run API...**\n📦 `{project}`")
+    await api_enable_run(session, token, project)
+
+    if prog:
+        await prog.update(
+            f"🚀 **[2/4] إنشاء الخدمة عبر API...**\n📦 `{project}`\n🐳 `{image}`\n⚙️ `{svc_name}`"
+        )
+    await api_create_run_service(session, token, project, region, svc_name, image)
+
+    if prog:
+        await prog.update(
+            f"⏳ **[3/4] انتظار نشر الخدمة...**\n📦 `{project}`\n⚙️ `{svc_name}`"
+        )
+    uri = await api_wait_service_ready(session, token, project, region, svc_name, prog)
+
+    if prog:
+        await prog.update(f"🔓 **[4/4] فتح الوصول العام...**\n📦 `{project}`")
+    try:
+        await api_set_public_invoker(session, token, project, region, svc_name)
+    except CloudApiError as e:
+        logger.warning(f"setIamPolicy failed (نكمل): {e}")
+
+    try:
+        svc = await api_get_service(session, token, project, region, svc_name)
+        uri = svc.get("uri") or uri
     except Exception:
         pass
 
-async def google_login_with_credentials(page, chat_id: int, email: str, password: str):
-    # 1) شاشة إدخال الإيميل
-    await _shot(page, chat_id, "🔐 **[1/4] شاشة إدخال الإيميل**")
-    try:
-        email_input = page.locator('input[type="email"]').first
-        await email_input.wait_for(state="visible", timeout=15000)
-        await email_input.fill(email)
-        await page.wait_for_timeout(500)
-        nxt = page.get_by_role("button", name=re.compile("Next|التالي", re.I))
-        if await nxt.is_visible(timeout=3000):
-            await nxt.click()
-        else:
-            await page.keyboard.press("Enter")
-    except Exception as e:
-        await _shot(page, chat_id, f"❌ فشل إدخال الإيميل: {e}")
-        raise AccountError(f"فشل إدخال الإيميل: {e}")
+    if prog:
+        await prog.update(f"🔎 **فحص الرابط...**\n🌐 `{extract_domain_from_service_url(uri)}`")
+    if await api_check_live(session, uri):
+        logger.info(f"✅ الخدمة ترد: {uri}")
+    else:
+        logger.warning(f"⚠️ الخدمة ما ردت خلال مهلة الفحص: {uri}")
+    return uri
 
-    await page.wait_for_timeout(3000)
 
-    # 2) شاشة إدخال كلمة السر
-    await _shot(page, chat_id, "🔐 **[2/4] شاشة إدخال كلمة السر**")
-    try:
-        pwd_input = page.locator('input[type="password"]').first
-        await pwd_input.wait_for(state="visible", timeout=15000)
-        await pwd_input.fill(password)
-        await page.wait_for_timeout(300)
-        nxt2 = page.get_by_role("button", name=re.compile("Next|التالي", re.I))
-        if await nxt2.is_visible(timeout=3000):
-            await nxt2.click()
-        else:
-            await page.keyboard.press("Enter")
-    except Exception as e:
-        await _shot(page, chat_id, f"❌ فشل إدخال كلمة السر: {e}")
-        raise AccountError(f"فشل إدخال كلمة السر: {e}")
-
-    await page.wait_for_timeout(5000)
-
-    # 3) بعد الدخول: 2FA / خطأ
-    body = (await page.content()).lower()
-    if "2-step verification" in body or "verify it's you" in body:
-        await _shot(page, chat_id, "⚠️ **[3/4] الحساب يتطلب تحققاً ثنائياً (2FA)**")
-        raise GoogleVerifyError("الحساب يتطلب تحققاً ثنائياً (2FA). عطّل 2FA مؤقتاً.")
-    if "couldn't find your google account" in body or "wrong password" in body:
-        await _shot(page, chat_id, "❌ **[3/4] الإيميل أو كلمة السر خطأ**")
-        raise AccountError("الإيميل أو كلمة السر خطأ.")
-
-    await _shot(page, chat_id, "✅ **[3/4] تم تسجيل الدخول بنجاح**")
-
-async def extract_sso_from_lab(page, chat_id: int) -> str:
-    # 4) شاشة المختبر
-    await _shot(page, chat_id, "🔬 **[4/4] صفحة المختبر**")
-
-    for text in ["Start Lab", "Open Google Cloud Console", "Open Console", "بدء المختبر"]:
+# ───────────────────────────────────────────────────────────────────────────
+# 4) مسار «إنشاء VLESS تلقائي» — إيميل + كلمة سر (API فقط)
+# ───────────────────────────────────────────────────────────────────────────
+def _safe_edit_or_send(chat_id: int, msg, text: str):
+    async def _do():
         try:
-            btn = page.get_by_text(text, exact=False).first
-            if await btn.is_visible(timeout=5000):
-                await btn.click()
-                await page.wait_for_timeout(5000)
-                await _shot(page, chat_id, f"🖱️ تم الضغط على «{text}»")
-                break
+            if msg is not None:
+                await client.edit_message(chat_id, msg.id, text)
+                return
         except Exception:
-            continue
+            pass
+        try:
+            await client.send_message(chat_id, text)
+        except Exception:
+            pass
+    return _do()
 
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        await page.wait_for_timeout(1500)
-        cur_url = page.url
-        if "console.cloud.google.com" in cur_url and "project=" in cur_url:
-            await _shot(page, chat_id, f"✅ **[4/4] تم استخراج SSO**\n`{cur_url[:120]}...`")
-            return cur_url
-        body = await page.content()
-        m = re.search(r"https?://[^\s\"'<>]*qwiklabs-gcp[^\s\"'<>]*", body)
-        if m:
-            await _shot(page, chat_id, f"✅ **[4/4] تم استخراج SSO من الصفحة**\n`{m.group(0)[:120]}...`")
-            return m.group(0)
-
-    await _shot(page, chat_id, "❌ لم أتمكن من استخراج SSO")
-    raise Exception("لم أتمكن من استخراج رابط SSO من المختبر.")
 
 async def auto_deploy_with_credentials(uid: int, chat_id: int, email: str, password: str):
-    temp_dir = None
-    context = None
+    msg = None
     try:
-        temp_dir = tempfile.mkdtemp()
-        async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=temp_dir,
-                headless=Config.HEADLESS,
-                args=[
-                    '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
-                    '--disable-blink-features=AutomationControlled', '--disable-infobars',
-                    '--window-size=1920,1080'
-                ],
-                viewport={'width': 1920, 'height': 1080}, locale='en-US'
+        msg = await client.send_message(chat_id, f"⚡ **جاري تسجيل الدخول عبر API...**\n👤 `{email}`")
+        token = await google_api_login(email, password)
+
+        session = aiohttp.ClientSession()
+        try:
+            projects = await api_list_projects(session, token)
+        finally:
+            await session.close()
+
+        p = pick_project(projects)
+        if not p:
+            raise CloudApiError(
+                "ما لقيت مشروع مختبر نشط لهذا الحساب.\n"
+                "💡 افتح صفحة المختبر واضغط Start Lab ثم أعد المحاولة."
             )
-            page = context.pages[0] if context.pages else await context.new_page()
+        project = _project_id_of(p)
+        sso_url = f"https://console.cloud.google.com/home/dashboard?project={project}"
 
-            await page.goto(Config.LAB_URL, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(2000)
+        if await info.has_active_task(uid):
+            await client.edit_message(chat_id, msg.id, "⏳ مهمة قيد المعالجة.")
+            return
+        if await info.is_url_used(sso_url):
+            await client.edit_message(
+                chat_id, msg.id, f"🚫 **هذا المشروع مستخدم من قبل!**\n📦 `{project}`"
+            )
+            return
 
-            await google_login_with_credentials(page, chat_id, email, password)
-            sso_url = await extract_sso_from_lab(page, chat_id)
-
-            project = extract_project_id(sso_url)
-            if not project:
-                raise Exception("رابط SSO لا يحتوي Project ID.")
-
-            await client.send_message(chat_id, f"✅ تم استخراج SSO!\n📦 `{project}`\n🚀 جاري النشر...")
-            await info.add_task(uid, chat_id, 0, sso_url, image=Config.DEFAULT_IMAGE)
-
-    except AccountError as ae:
-        await client.send_message(chat_id, f"🚫 **فشل الدخول:**\n{ae}")
-    except GoogleVerifyError as gve:
-        await client.send_message(chat_id, f"🚫 **تحقق جوجل:**\n{gve}")
+        tid = await info.add_task(uid, chat_id, msg.id, sso_url, image=Config.DEFAULT_IMAGE)
+        _task_tokens[tid] = token
+        _remember_token(uid, token)
+        await client.edit_message(
+            chat_id, msg.id, f"✅ **تم الدخول عبر API!**\n📦 `{project}`\n⚡ جاري النشر..."
+        )
+    except (AccountError, AccountDeletedError, GoogleVerifyError) as e:
+        await _safe_edit_or_send(chat_id, msg, f"🚫 **فشل الدخول:**\n{e}")
+    except CloudApiError as e:
+        await _safe_edit_or_send(chat_id, msg, f"❌ **فشل:**\n{e}")
     except Exception as e:
         logger.exception("auto_deploy failed")
-        await client.send_message(chat_id, f"❌ **فشل:**\n`{str(e)[:400]}`")
-    finally:
-        if context:
-            try: await context.close()
-            except: pass
-        if temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
+        await _safe_edit_or_send(chat_id, msg, f"❌ **فشل:**\n`{str(e)[:400]}`")
 # ═══════════════════════════════════════════════════════════════════════════
 # SEND VIDEO USING InputDocument
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1510,14 +1922,11 @@ async def process_task(task: Dict[str, Any]):
     sso_url = task["sso_url"]
     image = task.get("image") or Config.DEFAULT_IMAGE
     project = extract_project_id(sso_url)
-    temp_dir, context, flow = None, None, None
+    token = _task_tokens.pop(tid, None)
+    user_id = task.get("user_id") or chat_id
+    if not token:
+        token = _get_user_token(user_id)
     start_time = time.time()
-
-    if not project:
-        if msg_id:
-            await client.edit_message(chat_id, msg_id, "❌ الرابط لا يحتوي Project ID.")
-        await info.update_task(tid, status="failed", error="no_project_id")
-        return
 
     if await info.is_url_used(sso_url):
         if msg_id:
@@ -1526,78 +1935,101 @@ async def process_task(task: Dict[str, Any]):
         await info.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
         return
 
-    await info.update_task(tid, project_id=project)
+    prog = Progress(chat_id, msg_id, tid)
+    web = None
+    session = None
 
     try:
-        temp_dir = tempfile.mkdtemp()
-        async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=temp_dir,
-                headless=Config.HEADLESS,
-                args=[
-                    '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
-                    '--disable-blink-features=AutomationControlled', '--disable-infobars',
-                    '--window-size=1920,1080'
-                ],
-                viewport={'width': 1920, 'height': 1080}, locale='en-US'
-            )
-            page = context.pages[0] if context.pages else await context.new_page()
-            user_is_admin = await is_admin(task.get("user_id") or chat_id)
-            flow = FlowContext(page, chat_id, project, tid, msg_id, is_admin=user_is_admin)
+        session = aiohttp.ClientSession()
 
-            await page.goto(sso_url, wait_until="domcontentloaded", timeout=20000)
-            await page.wait_for_timeout(800)
+        # 1) توكن API: مخزّن (إيميل/كلمة سر) — أو من جلسة رابط SSO
+        if token and project:
+            if not await api_can_access_project(session, token, project):
+                token = None  # التوكن لحساب ثاني → نجرّب جلسة الرابط
+        if not token:
+            try:
+                await session.close()
+            except Exception:
+                pass
+            session = None
+            await prog.update("🔐 **فتح رابط SSO...**")
+            web = GoogleWebSession()
+            await web.open_sso(sso_url)
+            await prog.update("🔑 **استخراج توكن API...**")
+            token = await web.web_access_token()
+            session = aiohttp.ClientSession()
 
-            await step1_open_and_welcome(flow)
-            await step2_accept_tos(flow)
-            await step3_enable_api(flow, image)
-            await step4_create_service(flow, image)
-            deploy_url = await step5_wait_deploy(flow)
-            await step6_finalize(flow, deploy_url)
+        # 2) تحديد المشروع
+        if not project:
+            projs = await api_list_projects(session, token)
+            p = pick_project(projs)
+            if p:
+                project = _project_id_of(p)
+        if not project:
+            raise CloudApiError("ما قدرت أحدد المشروع (project id) من الرابط أو الحساب.")
+        await info.update_task(tid, project_id=project)
 
-            host = extract_domain_from_service_url(deploy_url)
-            duration = time.time() - start_time
+        # 3) النشر كامل عبر API (تفعيل → إنشاء → انتظار → وصول عام)
+        deploy_url = await cloud_deploy(session, token, project, image, prog)
 
-            await info.mark_url_used(sso_url, project, deploy_url)
-            await send_result(chat_id, host, duration)
-            await info.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
+        host = extract_domain_from_service_url(deploy_url)
+        duration = time.time() - start_time
+
+        await info.mark_url_used(sso_url, project, deploy_url)
+        await send_result(chat_id, host, duration)
+        await info.update_task(tid, status="done", deploy_url=deploy_url, finished_at=datetime.utcnow().isoformat())
 
     except TaskCancelledError:
         logger.info(f"Task #{tid} cancelled.")
-        if flow: await flow.update_status("🛑 تم الإلغاء.", buttons=[])
+        if msg_id:
+            try:
+                await client.edit_message(chat_id, msg_id, "🛑 تم الإلغاء.", buttons=None)
+            except Exception:
+                pass
     except AccountDeletedError as ade:
-        if flow:
-            await flow.send_error_photo(f"🚫 **الرابط منتهي أو الحساب محذوف!**\n\n📦 المشروع: `{project}`\n🔍 السبب: {str(ade)}\n\n💡 اطلب رابط SSO جديداً.")
+        await client.send_message(
+            chat_id,
+            f"🚫 **الرابط منتهي أو الحساب محذوف!**\n\n📦 المشروع: `{project}`\n"
+            f"🔍 السبب: {str(ade)}\n\n💡 اطلب رابط SSO جديداً.",
+        )
         await info.update_task(tid, status="failed", error="account_deleted", finished_at=datetime.utcnow().isoformat())
     except ServiceExistsError as see:
         logger.warning(f"Task #{tid} service exists: {see}")
-        if flow:
-            await flow.send_error_photo(
-                f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
-                f"📦 المشروع: `{project}`\n"
-                f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع.\n\n"
-                f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر."
-            )
+        await client.send_message(
+            chat_id,
+            f"⚠️ **الخدمة موجودة مسبقاً!**\n\n"
+            f"📦 المشروع: `{project}`\n"
+            f"🚫 توجد خدمة Cloud Run بنفس الاسم في هذا المشروع.\n\n"
+            f"💡 استخدم مشروعاً جديداً أو رابط SSO آخر.",
+        )
         await info.update_task(tid, status="failed", error="service_exists", finished_at=datetime.utcnow().isoformat())
-    except PageMismatchError as pme:
-        if flow: await flow.send_error_photo(f"🚫 **صفحة غير متوقعة:**\n{str(pme)[:300]}")
-        await info.update_task(tid, status="failed", error="page_mismatch", finished_at=datetime.utcnow().isoformat())
     except GoogleVerifyError as gve:
-        if flow: await flow.send_error_photo(f"🚫 **حماية جوجل:**\n{str(gve)}")
+        await client.send_message(
+            chat_id,
+            f"🚫 **حماية جوجل / الموافقة:**\n{str(gve)}\n\n"
+            f"💡 استخدم «⚡ إنشاء VLESS تلقائي» بالإيميل وكلمة السر — يتجاوز هذه الخطوة عبر API.",
+        )
         await info.update_task(tid, status="failed", error="google_verify", finished_at=datetime.utcnow().isoformat())
     except AccountError as ae:
-        if flow: await flow.send_error_photo(f"🚫 **فشل الدخول:**\n{str(ae)}")
-        await info.update_task(tid, status="failed", error=str(ae), finished_at=datetime.utcnow().isoformat())
+        await client.send_message(chat_id, f"🚫 **فشل الدخول:**\n{str(ae)}")
+        await info.update_task(tid, status="failed", error=str(ae)[:500], finished_at=datetime.utcnow().isoformat())
+    except CloudApiError as cae:
+        logger.warning(f"Task #{tid} api error: {cae}")
+        await client.send_message(chat_id, f"❌ **فشل من Google API:**\n`{str(cae)[:400]}`")
+        await info.update_task(tid, status="failed", error=str(cae)[:1000], finished_at=datetime.utcnow().isoformat())
     except Exception as e:
         logger.exception(f"Task #{tid} failed")
-        if flow: await flow.send_error_photo(f"❌ **فشل:**\n`{str(e)[:400]}`")
+        await client.send_message(chat_id, f"❌ **فشل:**\n`{str(e)[:400]}`")
         await info.update_task(tid, status="failed", error=str(e)[:1000], finished_at=datetime.utcnow().isoformat())
     finally:
-        if context:
-            try: await context.close()
-            except: pass
-        if temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
+        if web is not None:
+            await web.close()
+
 
 async def worker():
     while True:
@@ -2338,7 +2770,7 @@ async def on_text(event):
             pass
         if not email:
             return await event.reply("❌ انتهت الصلاحية.")
-        await event.reply(f"⏳ جاري تسجيل الدخول بـ `{email}` ثم فتح المختبر...")
+        await event.reply(f"⏳ جاري تسجيل الدخول عبر API بـ `{email}` ثم النشر...")
         asyncio.create_task(auto_deploy_with_credentials(event.sender_id, event.chat_id, email, password))
         return
 
@@ -2513,10 +2945,11 @@ async def cb_auto_vless(event):
         return await event.answer("هذه الميزة للأدمن فقط.", alert=True)
     _state(uid)["awaiting"] = "auto_email"
     await event.edit(
-        "⚡ **إنشاء VLESS تلقائي**\n\n"
+        "⚡ **إنشاء VLESS تلقائي (API — بدون متصفح)**\n\n"
         "1️⃣ أرسل **إيميل حساب Google Skills** الخاص بك.\n"
         "2️⃣ ثم أرسل **كلمة السر**.\n"
-        "3️⃣ سأدخل تلقائياً، أفتح المختبر، أستخرج SSO، وأنشر Cloud Run.\n\n"
+        "3️⃣ سأسجّل الدخول عبر API، أحدد مشروع المختبر، أفعّل Cloud Run وأنشر مباشرة.\n\n"
+        "💡 تأكد أن المختبر مفتوح (Start Lab) قبل الإرسال.\n"
         "⚠️ **تنبيه:** كلمة السر تُحذف فوراً بعد الاستلام.\n\n"
         "أو /cancel للإلغاء.",
         buttons=[[Button.inline("❌ إلغاء", data=b"auto_cancel")]],
@@ -2849,6 +3282,7 @@ async def main():
             _bot_username = me.username
     except Exception:
         pass
+    logger.info("⚡ Engine: HTTP API فقط (بدون Playwright)")
     logger.info("✅ Bot online")
     logger.info(f"💾 Info file: {Config.INFO_FILE}")
     logger.info(f"👥 Users: {len(info.users)} | 🔗 GitHub: {sum(len(v) for v in info.github.values())} | 📋 Tasks: {len(info.tasks)} | 🤝 Refs: {len(info.referrals)} | 🎬 Videos: {len(info.buttons)} | 📦 Containers: {len(info.containers)}")
