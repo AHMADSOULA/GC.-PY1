@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Auto VLESS via Google Login
-========================================================
-- زر "⚡ إنشاء VLESS تلقائي" للأدمن: إيميل + كلمة سر → دخول Playwright → SSO → نشر Cloud Run → VLESS.
+Cloud Run Auto-Deploy Bot — Auto VLESS + Login Screenshots + All Features
+=========================================================================
+- زر "⚡ إنشاء VLESS تلقائي" للأدمن: إيميل + كلمة سر → صور لكل خطوة دخول → SSO → نشر → VLESS.
+- صور في كل خطوات الدخول (إيميل، كلمة سر، 2FA، مختبر، Start Lab، استخراج SSO).
 - كل الميزات السابقة: حاويات، دعوات، VIP، حظر، فيديوهات، GitHub، bot_info.txt.
 """
 
@@ -1160,10 +1161,21 @@ async def step6_finalize(flow: FlowContext, deploy_url: str):
     await asyncio.sleep(0.5)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# GOOGLE LOGIN + EXTRACT SSO (لزر Auto VLESS)
+# LOGIN SCREENSHOT HELPER + GOOGLE LOGIN + EXTRACT SSO
 # ═══════════════════════════════════════════════════════════════════════════
-async def google_login_with_credentials(page, email: str, password: str):
-    # انتظار حقل البريد
+async def _shot(page, chat_id: int, caption: str):
+    try:
+        path = os.path.join(Config.SCREENSHOT_DIR, f"login_{int(time.time())}.png")
+        await page.screenshot(path=path, full_page=False)
+        await client.send_message(chat_id, caption, file=path)
+        try: os.remove(path)
+        except Exception: pass
+    except Exception:
+        pass
+
+async def google_login_with_credentials(page, chat_id: int, email: str, password: str):
+    # 1) شاشة إدخال الإيميل
+    await _shot(page, chat_id, "🔐 **[1/4] شاشة إدخال الإيميل**")
     try:
         email_input = page.locator('input[type="email"]').first
         await email_input.wait_for(state="visible", timeout=15000)
@@ -1175,11 +1187,13 @@ async def google_login_with_credentials(page, email: str, password: str):
         else:
             await page.keyboard.press("Enter")
     except Exception as e:
+        await _shot(page, chat_id, f"❌ فشل إدخال الإيميل: {e}")
         raise AccountError(f"فشل إدخال الإيميل: {e}")
 
     await page.wait_for_timeout(3000)
 
-    # انتظار حقل كلمة السر
+    # 2) شاشة إدخال كلمة السر
+    await _shot(page, chat_id, "🔐 **[2/4] شاشة إدخال كلمة السر**")
     try:
         pwd_input = page.locator('input[type="password"]').first
         await pwd_input.wait_for(state="visible", timeout=15000)
@@ -1191,24 +1205,33 @@ async def google_login_with_credentials(page, email: str, password: str):
         else:
             await page.keyboard.press("Enter")
     except Exception as e:
+        await _shot(page, chat_id, f"❌ فشل إدخال كلمة السر: {e}")
         raise AccountError(f"فشل إدخال كلمة السر: {e}")
 
     await page.wait_for_timeout(5000)
 
+    # 3) بعد الدخول: 2FA / خطأ
     body = (await page.content()).lower()
     if "2-step verification" in body or "verify it's you" in body:
+        await _shot(page, chat_id, "⚠️ **[3/4] الحساب يتطلب تحققاً ثنائياً (2FA)**")
         raise GoogleVerifyError("الحساب يتطلب تحققاً ثنائياً (2FA). عطّل 2FA مؤقتاً.")
     if "couldn't find your google account" in body or "wrong password" in body:
+        await _shot(page, chat_id, "❌ **[3/4] الإيميل أو كلمة السر خطأ**")
         raise AccountError("الإيميل أو كلمة السر خطأ.")
 
-async def extract_sso_from_lab(page) -> str:
-    # الضغط على Start Lab أو Open Console
+    await _shot(page, chat_id, "✅ **[3/4] تم تسجيل الدخول بنجاح**")
+
+async def extract_sso_from_lab(page, chat_id: int) -> str:
+    # 4) شاشة المختبر
+    await _shot(page, chat_id, "🔬 **[4/4] صفحة المختبر**")
+
     for text in ["Start Lab", "Open Google Cloud Console", "Open Console", "بدء المختبر"]:
         try:
             btn = page.get_by_text(text, exact=False).first
             if await btn.is_visible(timeout=5000):
                 await btn.click()
                 await page.wait_for_timeout(5000)
+                await _shot(page, chat_id, f"🖱️ تم الضغط على «{text}»")
                 break
         except Exception:
             continue
@@ -1218,11 +1241,15 @@ async def extract_sso_from_lab(page) -> str:
         await page.wait_for_timeout(1500)
         cur_url = page.url
         if "console.cloud.google.com" in cur_url and "project=" in cur_url:
+            await _shot(page, chat_id, f"✅ **[4/4] تم استخراج SSO**\n`{cur_url[:120]}...`")
             return cur_url
         body = await page.content()
         m = re.search(r"https?://[^\s\"'<>]*qwiklabs-gcp[^\s\"'<>]*", body)
         if m:
+            await _shot(page, chat_id, f"✅ **[4/4] تم استخراج SSO من الصفحة**\n`{m.group(0)[:120]}...`")
             return m.group(0)
+
+    await _shot(page, chat_id, "❌ لم أتمكن من استخراج SSO")
     raise Exception("لم أتمكن من استخراج رابط SSO من المختبر.")
 
 async def auto_deploy_with_credentials(uid: int, chat_id: int, email: str, password: str):
@@ -1246,16 +1273,14 @@ async def auto_deploy_with_credentials(uid: int, chat_id: int, email: str, passw
             await page.goto(Config.LAB_URL, wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(2000)
 
-            await google_login_with_credentials(page, email, password)
-            sso_url = await extract_sso_from_lab(page)
+            await google_login_with_credentials(page, chat_id, email, password)
+            sso_url = await extract_sso_from_lab(page, chat_id)
 
             project = extract_project_id(sso_url)
             if not project:
                 raise Exception("رابط SSO لا يحتوي Project ID.")
 
             await client.send_message(chat_id, f"✅ تم استخراج SSO!\n📦 `{project}`\n🚀 جاري النشر...")
-
-            # نضيف المهمة ونمررها للـ worker
             await info.add_task(uid, chat_id, 0, sso_url, image=Config.DEFAULT_IMAGE)
 
     except AccountError as ae:
@@ -2293,7 +2318,6 @@ async def on_text(event):
         )
         return
 
-    # ⚡ Auto VLESS: استلام الإيميل
     if st.get("awaiting") == "auto_email":
         st["auto_email"] = event.raw_text.strip()
         st["awaiting"] = "auto_password"
@@ -2304,7 +2328,6 @@ async def on_text(event):
         )
         return
 
-    # ⚡ Auto VLESS: استلام كلمة السر
     if st.get("awaiting") == "auto_password":
         email = st.pop("auto_email", None)
         password = event.raw_text.strip()
@@ -2483,7 +2506,6 @@ async def cb_cont_cancel_sso(event):
     try: await event.delete()
     except Exception: pass
 
-# ⚡ Auto VLESS callback
 @client.on(events.CallbackQuery(data=b"auto_vless"))
 async def cb_auto_vless(event):
     uid = event.sender_id
