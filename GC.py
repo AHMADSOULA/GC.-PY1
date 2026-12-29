@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Cloud Run Auto-Deploy Bot — Fixed Dashboard Redirect + Fast + All Features
-===========================================================================
-- إصلاح مشكلة فتح dashboard بدل run/create.
-- إغلاق النوافذ المنبثقة (Gemini Cloud Assist) تلقائياً.
-- تسريع الخطوات + اكتشاف rejected.
-- صور للأدمن فقط.
-- حاويات، دعوات، VIP، GitHub، فيديوهات، bot_info.txt.
+Cloud Run Auto-Deploy Bot — Fast + Fixed Container Image URL + Auto VLESS
+==========================================================================
+- إصلاح جذري لحقل Container Image URL بـ 4 استراتيجيات + fallback JS.
+- زر "⚡ إنشاء VLESS تلقائي" للأدمن (إيميل + كلمة سر → SSO → نشر → VLESS).
+- نشر تلقائي من روابط SSO كما كان.
+- كل الميزات السابقة: حاويات، دعوات، VIP، حظر، فيديوهات، GitHub، bot_info.txt.
 """
 
 import asyncio
@@ -117,7 +116,6 @@ logger = setup_logger()
 # ═══════════════════════════════════════════════════════════════════════════
 # VLESS & HELPERS
 # ═══════════════════════════════════════════════════════════════════════════
-
 VLESS_UUID = "aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000"
 VLESS_TEMPLATE = (
     "vless://{uuid}@google.com:443"
@@ -900,7 +898,7 @@ class FlowContext:
         raise PageMismatchError(f"ليس في صفحة ({step_name}). URL={self.page.url}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 6 خطوات SSO — سريعة
+# 6 خطوات SSO
 # ═══════════════════════════════════════════════════════════════════════════
 async def _accept_workspace_terms(flow: FlowContext) -> bool:
     for frame in flow.page.frames:
@@ -1020,30 +1018,24 @@ async def step3_enable_api(flow: FlowContext, image: str):
     except Exception:
         logger.warning("Manage/Disable لم يظهر بعد التفعيل، نكمل")
 
+# ═══════════════════════════════════════════════════════════════════════════
+# STEP 4: FIXED CONTAINER IMAGE URL (4 strategies + JS fallback)
+# ═══════════════════════════════════════════════════════════════════════════
 async def step4_create_service(flow: FlowContext, image: str):
     await flow.update_status(f"🚀 **[4/6] إنشاء الخدمة...**\n📦 `{flow.project_id}`\n🐳 `{image}`")
     url = f"https://console.cloud.google.com/run/create?project={flow.project_id}"
-    await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-    await flow.page.wait_for_timeout(2500)
+    await flow.page.goto(url, wait_until="domcontentloaded", timeout=25000)
+    await flow.page.wait_for_timeout(3000)
 
-    # إغلاق أي نافذة منبثقة (Gemini Cloud Assist)
-    try:
-        await flow.page.keyboard.press("Escape")
-    except Exception:
-        pass
-    await flow.page.wait_for_timeout(500)
+    # 1) إغلاق أي نافذة منبثقة (Gemini Cloud Assist / Welcome)
+    for _ in range(2):
+        try:
+            await flow.page.keyboard.press("Escape")
+            await flow.page.wait_for_timeout(400)
+        except Exception:
+            pass
 
-    # إذا لم نجد حقل Container Image URL → نعيد التوجيه
-    try:
-        body = (await flow.page.content()).lower()
-        if "container image url" not in body and "container image" not in body:
-            await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            await flow.page.wait_for_timeout(2000)
-    except Exception:
-        pass
-
-    await flow.verify_page(["cloud run", "container image url", "create"], "إنشاء الخدمة")
-
+    # 2) فحص وجود الخدمة مسبقاً
     try:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text or "service already exists" in body_text:
@@ -1053,23 +1045,109 @@ async def step4_create_service(flow: FlowContext, image: str):
     except Exception:
         pass
 
+    # 3) البحث عن حقل الإدخال بـ 4 استراتيجيات
     typed = False
-    for attempt in range(3):
+
+    # ═══ الاستراتيجية 1: input مباشر ═══
+    for sel in [
+        'input[placeholder*="container image" i]',
+        'input[aria-label*="container image" i]',
+        'input[formcontrolname*="image" i]',
+        'input[type="text"][id*="image" i]',
+    ]:
         try:
-            label = flow.page.get_by_text("Container Image URL").first
-            await label.click(timeout=6000)
-            await flow.page.wait_for_timeout(200)
-            await flow.page.keyboard.type(image, delay=15)
-            typed = True
-            break
-        except PlaywrightTimeoutError:
-            try:
-                await flow.page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                await flow.page.wait_for_timeout(1500)
-            except Exception:
-                pass
+            inp = flow.page.locator(sel).first
+            if await inp.is_visible(timeout=3000):
+                await inp.click()
+                await flow.page.wait_for_timeout(200)
+                await inp.fill(image)
+                typed = True
+                logger.info(f"step4: typed via selector {sel}")
+                break
         except Exception:
-            await flow.page.wait_for_timeout(800)
+            continue
+
+    # ═══ الاستراتيجية 2: Text "Container Image URL" ثم الكتابة ═══
+    if not typed:
+        for text in ["Container Image URL", "Container image URL", "Container Image", "رابط صورة الحاوية"]:
+            try:
+                el = flow.page.get_by_text(text, exact=False).first
+                if await el.is_visible(timeout=4000):
+                    await el.click()
+                    await flow.page.wait_for_timeout(400)
+                    await flow.page.keyboard.type(image, delay=15)
+                    typed = True
+                    logger.info(f"step4: typed via label '{text}'")
+                    break
+            except Exception:
+                continue
+
+    # ═══ الاستراتيجية 3: radio/button/tab "Container image" ثم textarea/input ═══
+    if not typed:
+        for role in ["radio", "button", "tab"]:
+            try:
+                el = flow.page.get_by_role(role, name=re.compile("Container image", re.I)).first
+                if await el.is_visible(timeout=3000):
+                    await el.click()
+                    await flow.page.wait_for_timeout(800)
+                    for sel in ['input[type="text"]', 'textarea']:
+                        inp = flow.page.locator(sel).first
+                        if await inp.is_visible(timeout=3000):
+                            await inp.click()
+                            await inp.fill(image)
+                            typed = True
+                            logger.info(f"step4: typed via {role} then {sel}")
+                            break
+                    if typed: break
+            except Exception:
+                continue
+
+    # ═══ الاستراتيجية 4: JS fallback ═══
+    if not typed:
+        try:
+            await flow.page.evaluate("""(img) => {
+                const all = Array.from(document.querySelectorAll('input, textarea'));
+                const target = all.find(el => {
+                    const ph = (el.placeholder || '').toLowerCase();
+                    const al = (el.getAttribute('aria-label') || '').toLowerCase();
+                    const id = (el.id || '').toLowerCase();
+                    return ph.includes('image') || al.includes('image') || id.includes('image');
+                });
+                if (target) {
+                    target.focus();
+                    target.value = img;
+                    target.dispatchEvent(new Event('input', {bubbles: true}));
+                    target.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+            }""", image)
+            await flow.page.wait_for_timeout(500)
+            val = await flow.page.evaluate("""() => {
+                const all = Array.from(document.querySelectorAll('input, textarea'));
+                const target = all.find(el => {
+                    const ph = (el.placeholder || '').toLowerCase();
+                    return ph.includes('image') && el.value;
+                });
+                return target ? target.value : '';
+            }""")
+            if val and image[:10] in val:
+                typed = True
+                logger.info("step4: typed via JS evaluate")
+        except Exception as e:
+            logger.warning(f"step4 JS strategy failed: {e}")
+
+    if not typed:
+        try:
+            await flow.page.reload(wait_until="domcontentloaded", timeout=20000)
+            await flow.page.wait_for_timeout(3000)
+            el = flow.page.get_by_text("Container Image URL", exact=False).first
+            if await el.is_visible(timeout=5000):
+                await el.click()
+                await flow.page.wait_for_timeout(400)
+                await flow.page.keyboard.type(image, delay=15)
+                typed = True
+                logger.info("step4: typed after reload")
+        except Exception:
+            pass
 
     if not typed:
         body_text = (await flow.page.content()).lower()
@@ -1077,8 +1155,9 @@ async def step4_create_service(flow: FlowContext, image: str):
             raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
         raise Exception("فشل الوصول إلى حقل Container Image URL.")
 
-    await flow.page.wait_for_timeout(1800)
+    await flow.page.wait_for_timeout(2000)
 
+    # ═══ Instance-based (اختياري) ═══
     try:
         radio = flow.page.get_by_role("radio", name=re.compile("Instance-based", re.I))
         if await radio.is_visible(timeout=1500):
@@ -1086,27 +1165,29 @@ async def step4_create_service(flow: FlowContext, image: str):
     except Exception:
         pass
 
+    # ═══ Allow public access ═══
     try:
         await flow.page.get_by_role("radio", name="Allow public access").click(timeout=2000)
     except Exception:
         pass
 
+    # ═══ Hide + End + Create ═══
     try:
         await flow.page.get_by_role("button", name="Hide").click(timeout=1000)
     except Exception:
         pass
-
     await flow.page.keyboard.press("End")
     await flow.page.wait_for_timeout(800)
 
     try:
-        await flow.page.get_by_role("button", name="Create").click(force=True)
+        await flow.page.get_by_role("button", name=re.compile("^Create$|إنشاء", re.I)).click(force=True)
     except Exception as e:
         body_text = (await flow.page.content()).lower()
         if "already exists" in body_text:
             raise ServiceExistsError("توجد خدمة Cloud Run بنفس الاسم مسبقاً.")
         raise Exception(f"فشل الضغط على Create: {e}")
 
+    # ═══ فحص بدء النشر ═══
     started = False
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -1164,6 +1245,197 @@ async def step5_wait_deploy(flow: FlowContext) -> str:
 async def step6_finalize(flow: FlowContext, deploy_url: str):
     await flow.update_status("✅ **[6/6] اكتمل النشر!**")
     await asyncio.sleep(0.5)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# LOGIN HELPERS + AUTO VLESS
+# ═══════════════════════════════════════════════════════════════════════════
+async def _shot(page, chat_id: int, caption: str):
+    try:
+        path = os.path.join(Config.SCREENSHOT_DIR, f"login_{int(time.time())}.png")
+        await page.screenshot(path=path, full_page=False)
+        await client.send_message(chat_id, caption, file=path)
+        try: os.remove(path)
+        except Exception: pass
+    except Exception:
+        pass
+
+async def google_login_with_credentials(page, chat_id: int, email: str, password: str):
+    await _shot(page, chat_id, "📄 **[1/4] صفحة المختبر**")
+
+    joined = False
+    for text in ["Join", "Start", "ابدأ", "انضم", "Start Lab", "Open Lab", "Join now"]:
+        try:
+            btn = page.get_by_role("button", name=re.compile(text, re.I)).first
+            if await btn.is_visible(timeout=3000):
+                await btn.click()
+                joined = True
+                await page.wait_for_timeout(3000)
+                await _shot(page, chat_id, f"🖱️ تم الضغط على «{text}»")
+                break
+        except Exception:
+            continue
+
+    if not joined:
+        try:
+            link = page.locator('a:has-text("Join"), a:has-text("Sign in"), a:has-text("Start")').first
+            if await link.is_visible(timeout=3000):
+                await link.click()
+                await page.wait_for_timeout(3000)
+                await _shot(page, chat_id, "🖱️ تم الضغط على رابط Join")
+        except Exception:
+            pass
+
+    try:
+        google_btn = page.get_by_text(re.compile("Sign in with Google|Continue with Google|Google", re.I)).first
+        if await google_btn.is_visible(timeout=5000):
+            await google_btn.click()
+            await page.wait_for_timeout(4000)
+            await _shot(page, chat_id, "🔐 **[2/4] صفحة تسجيل الدخول عبر Google**")
+    except Exception:
+        pass
+
+    await page.wait_for_timeout(2000)
+
+    body = (await page.content()).lower()
+    if "accounts.google.com" not in page.url and "input[type=\"email\"]" not in body:
+        try:
+            signin = page.get_by_role("button", name=re.compile("Sign in|تسجيل الدخول", re.I)).first
+            if await signin.is_visible(timeout=3000):
+                await signin.click()
+                await page.wait_for_timeout(3000)
+        except Exception:
+            pass
+
+    await _shot(page, chat_id, "🔐 **[3/4] شاشة إدخال الإيميل**")
+    try:
+        email_input = page.locator('input[type="email"]').first
+        await email_input.wait_for(state="visible", timeout=20000)
+        await email_input.fill(email)
+        await page.wait_for_timeout(500)
+        nxt = page.get_by_role("button", name=re.compile("Next|التالي", re.I))
+        if await nxt.is_visible(timeout=3000):
+            await nxt.click()
+        else:
+            await page.keyboard.press("Enter")
+    except Exception as e:
+        await _shot(page, chat_id, f"❌ فشل إدخال الإيميل: {e}")
+        raise AccountError(f"فشل إدخال الإيميل: {e}")
+
+    await page.wait_for_timeout(3000)
+
+    await _shot(page, chat_id, "🔐 **[4/4] شاشة إدخال كلمة السر**")
+    try:
+        pwd_input = page.locator('input[type="password"]').first
+        await pwd_input.wait_for(state="visible", timeout=15000)
+        await pwd_input.fill(password)
+        await page.wait_for_timeout(300)
+        nxt2 = page.get_by_role("button", name=re.compile("Next|التالي", re.I))
+        if await nxt2.is_visible(timeout=3000):
+            await nxt2.click()
+        else:
+            await page.keyboard.press("Enter")
+    except Exception as e:
+        await _shot(page, chat_id, f"❌ فشل إدخال كلمة السر: {e}")
+        raise AccountError(f"فشل إدخال كلمة السر: {e}")
+
+    await page.wait_for_timeout(5000)
+
+    body = (await page.content()).lower()
+    if "2-step verification" in body or "verify it's you" in body:
+        await _shot(page, chat_id, "⚠️ الحساب يتطلب تحققاً ثنائياً (2FA)")
+        raise GoogleVerifyError("الحساب يتطلب تحققاً ثنائياً (2FA). عطّل 2FA مؤقتاً.")
+    if "couldn't find your google account" in body or "wrong password" in body:
+        await _shot(page, chat_id, "❌ الإيميل أو كلمة السر خطأ")
+        raise AccountError("الإيميل أو كلمة السر خطأ.")
+
+    await _shot(page, chat_id, "✅ تم تسجيل الدخول بنجاح")
+
+    try:
+        await page.goto(Config.LAB_URL, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(3000)
+    except Exception:
+        pass
+
+async def extract_sso_from_lab(page, chat_id: int) -> str:
+    await _shot(page, chat_id, "🔬 **صفحة المختبر — بدء استخراج SSO**")
+
+    for text in ["Start Lab", "Open Google Cloud Console", "Open Console", "بدء المختبر", "Start"]:
+        try:
+            btn = page.get_by_text(text, exact=False).first
+            if await btn.is_visible(timeout=5000):
+                await btn.click()
+                await page.wait_for_timeout(5000)
+                await _shot(page, chat_id, f"🖱️ تم الضغط على «{text}»")
+                break
+        except Exception:
+            continue
+
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        await page.wait_for_timeout(1500)
+        cur_url = page.url
+        if "console.cloud.google.com" in cur_url and "project=" in cur_url:
+            await _shot(page, chat_id, f"✅ تم استخراج SSO\n`{cur_url[:120]}...`")
+            return cur_url
+        body = await page.content()
+        m = re.search(r"https?://[^\s\"'<>]*qwiklabs-gcp[^\s\"'<>]*", body)
+        if m:
+            await _shot(page, chat_id, f"✅ تم استخراج SSO\n`{m.group(0)[:120]}...`")
+            return m.group(0)
+        elapsed = 90 - (deadline - time.time())
+        if elapsed > 15 and int(elapsed) % 15 == 0:
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+
+    await _shot(page, chat_id, "❌ لم أتمكن من استخراج SSO")
+    raise Exception("لم أتمكن من استخراج رابط SSO من المختبر.")
+
+async def auto_deploy_with_credentials(uid: int, chat_id: int, email: str, password: str):
+    temp_dir = None
+    context = None
+    try:
+        temp_dir = tempfile.mkdtemp()
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=temp_dir,
+                headless=Config.HEADLESS,
+                args=[
+                    '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+                    '--disable-blink-features=AutomationControlled', '--disable-infobars',
+                    '--window-size=1920,1080'
+                ],
+                viewport={'width': 1920, 'height': 1080}, locale='en-US'
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+
+            await page.goto(Config.LAB_URL, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+
+            await google_login_with_credentials(page, chat_id, email, password)
+            sso_url = await extract_sso_from_lab(page, chat_id)
+
+            project = extract_project_id(sso_url)
+            if not project:
+                raise Exception("رابط SSO لا يحتوي Project ID.")
+
+            await client.send_message(chat_id, f"✅ تم استخراج SSO!\n📦 `{project}`\n🚀 جاري النشر...")
+            await info.add_task(uid, chat_id, 0, sso_url, image=Config.DEFAULT_IMAGE)
+
+    except AccountError as ae:
+        await client.send_message(chat_id, f"🚫 **فشل الدخول:**\n{ae}")
+    except GoogleVerifyError as gve:
+        await client.send_message(chat_id, f"🚫 **تحقق جوجل:**\n{gve}")
+    except Exception as e:
+        logger.exception("auto_deploy failed")
+        await client.send_message(chat_id, f"❌ **فشل:**\n`{str(e)[:400]}`")
+    finally:
+        if context:
+            try: await context.close()
+            except: pass
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SEND VIDEO USING InputDocument
@@ -1382,12 +1654,14 @@ async def process_task(task: Dict[str, Any]):
     start_time = time.time()
 
     if not project:
-        await client.edit_message(chat_id, msg_id, "❌ الرابط لا يحتوي Project ID.")
+        if msg_id:
+            await client.edit_message(chat_id, msg_id, "❌ الرابط لا يحتوي Project ID.")
         await info.update_task(tid, status="failed", error="no_project_id")
         return
 
     if await info.is_url_used(sso_url):
-        await client.edit_message(chat_id, msg_id, "⚠️ هذا الرابط مستخدم من قبل!")
+        if msg_id:
+            await client.edit_message(chat_id, msg_id, "⚠️ هذا الرابط مستخدم من قبل!")
         await client.send_message(chat_id, f"🚫 **الرابط مستخدم من قبل!**\n\n📦 `{project}`")
         await info.update_task(tid, status="failed", error="url_already_used", finished_at=datetime.utcnow().isoformat())
         return
@@ -2184,6 +2458,30 @@ async def on_text(event):
         )
         return
 
+    if st.get("awaiting") == "auto_email":
+        st["auto_email"] = event.raw_text.strip()
+        st["awaiting"] = "auto_password"
+        await event.reply(
+            "🔑 أرسل **كلمة سر حساب Google** الآن.\n"
+            "⚠️ سيتم حذف الرسالة فوراً بعد الاستلام.",
+            buttons=[[Button.inline("❌ إلغاء", data=b"auto_cancel")]],
+        )
+        return
+
+    if st.get("awaiting") == "auto_password":
+        email = st.pop("auto_email", None)
+        password = event.raw_text.strip()
+        st.pop("awaiting", None)
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        if not email:
+            return await event.reply("❌ انتهت الصلاحية.")
+        await event.reply(f"⏳ جاري تسجيل الدخول بـ `{email}` ثم فتح المختبر...")
+        asyncio.create_task(auto_deploy_with_credentials(event.sender_id, event.chat_id, email, password))
+        return
+
     awaiting = st.get("awaiting")
     if awaiting in ("adm_ban_id", "adm_unban_id", "adm_vip_id", "adm_revoke_id"):
         txt = event.raw_text.strip()
@@ -2347,6 +2645,30 @@ async def cb_cont_cancel_sso(event):
     await event.answer("أُلغي.")
     try: await event.delete()
     except Exception: pass
+
+@client.on(events.CallbackQuery(data=b"auto_vless"))
+async def cb_auto_vless(event):
+    uid = event.sender_id
+    if not await is_admin(uid):
+        return await event.answer("هذه الميزة للأدمن فقط.", alert=True)
+    _state(uid)["awaiting"] = "auto_email"
+    await event.edit(
+        "⚡ **إنشاء VLESS تلقائي**\n\n"
+        "1️⃣ أرسل **إيميل حساب Google Skills** الخاص بك.\n"
+        "2️⃣ ثم أرسل **كلمة السر**.\n"
+        "3️⃣ سأدخل تلقائياً، أفتح المختبر، أستخرج SSO، وأنشر Cloud Run.\n\n"
+        "⚠️ **تنبيه:** كلمة السر تُحذف فوراً بعد الاستلام.\n\n"
+        "أو /cancel للإلغاء.",
+        buttons=[[Button.inline("❌ إلغاء", data=b"auto_cancel")]],
+    )
+
+@client.on(events.CallbackQuery(data=b"auto_cancel"))
+async def cb_auto_cancel(event):
+    uid = event.sender_id
+    _state(uid).pop("awaiting", None)
+    _state(uid).pop("auto_email", None)
+    await event.answer("أُلغي.")
+    await cmd_start(event)
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and e.document))
 async def on_file(event):
@@ -2552,6 +2874,7 @@ async def cmd_start(event):
     buttons = []
     if admin:
         buttons.append([Button.inline("👑 لوحة الأدمن", data=b"adm_menu")])
+        buttons.append([Button.inline("⚡ إنشاء VLESS تلقائي", data=b"auto_vless")])
     buttons.append([Button.inline("📦 حاوياتي", data=b"containers_menu")])
     buttons.append([Button.inline("📚 شروحات استخدام البوت", data=b"tutorials_menu")])
     buttons.append([Button.inline("🔗 رابط دعوتي", data=b"ref_link")])
@@ -2639,6 +2962,7 @@ async def cmd_cancel(event):
     st.pop("adm_target", None)
     st.pop("pending_sso", None)
     st.pop("cont_name", None)
+    st.pop("auto_email", None)
     if await is_admin(event.sender_id):
         await event.reply("أُلغي.", buttons=[[Button.inline("👑 لوحة الأدمن", data=b"adm_menu")]])
     else:
